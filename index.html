@@ -4554,28 +4554,31 @@ globalThis.BabelianOCRUI={
     function earlierStrokeContact(points,group,item,before){
       const baseMask=masks.base,glyph=letters[item.letter],mask=masks[item.letter];
       if(!baseMask?.alpha||!glyph||!mask)return null;
-      const size=group.baseSize??500,radius=size*.006,minSpan=Math.max(.5,size*.004),angle=rad(item.rotation),c=Math.cos(angle),s=Math.sin(angle),scale=glyph.width/item.size;
+      const size=group.baseSize??500,minSpan=Math.max(.5,size*.004),angle=rad(item.rotation),c=Math.cos(angle),s=Math.sin(angle),scale=glyph.width/item.size;
       const baseAngle=rad(group.baseRotation??0),bc=Math.cos(baseAngle),bs=Math.sin(baseAngle),baseScale=base.width/size;
       const bpx=base.width*base.pivotX,bpy=base.height*base.pivotY,gpx=glyph.width*glyph.pivotX,gpy=glyph.height*glyph.pivotY;
       // Only a narrow normal section of the actual base ink is admissible:
       // this is not an inflated letter box or an unconditional proximity hit.
-      const offsets=[0,-.25,.25,-.5,.5,-.75,.75,-1,1];let lo=0,hi=0,run=null;
-      const valid=()=>run&&run.count>=4&&run.end-run.at>=minSpan;
-      for(let k=0;k<points.length;k++){
-        const p=points[k];if(p.at>=before)break;
-        while(lo<k&&points[lo].at<p.at-radius)lo++;
-        hi=Math.max(hi,k);while(hi<points.length-1&&points[hi].at<p.at+radius)hi++;
-        const dx=points[hi].x-points[lo].x,dy=points[hi].y-points[lo].y,length=Math.hypot(dx,dy);let contact=null;
-        if(length>1e-9)for(const offset of offsets){
-          const x=p.x-dy/length*radius*offset,y=p.y+dx/length*radius*offset,bx=x-group.cx,by=y-group.cy;
-          if(sampleMask(baseMask,(bx*bc+by*bs)*baseScale+bpx,(-bx*bs+by*bc)*baseScale+bpy)<128)continue;
-          const gx=x-item.x,gy=y-item.y;
-          if(sampleMask(mask,(gx*c+gy*s)*scale+gpx,(-gx*s+gy*c)*scale+gpy)>=128){contact={x,y,at:p.at};break;}
+      function pass(radius){
+        const offsets=[0,-.25,.25,-.5,.5,-.75,.75,-1,1];let lo=0,hi=0,run=null;
+        const valid=()=>run&&run.count>=4&&run.end-run.at>=minSpan;
+        for(let k=0;k<points.length;k++){
+          const p=points[k];if(p.at>=before)break;
+          while(lo<k&&points[lo].at<p.at-radius)lo++;
+          hi=Math.max(hi,k);while(hi<points.length-1&&points[hi].at<p.at+radius)hi++;
+          const dx=points[hi].x-points[lo].x,dy=points[hi].y-points[lo].y,length=Math.hypot(dx,dy);let contact=null;
+          if(length>1e-9)for(const offset of offsets){
+            const x=p.x-dy/length*radius*offset,y=p.y+dx/length*radius*offset,bx=x-group.cx,by=y-group.cy;
+            if(sampleMask(baseMask,(bx*bc+by*bs)*baseScale+bpx,(-bx*bs+by*bc)*baseScale+bpy)<128)continue;
+            const gx=x-item.x,gy=y-item.y;
+            if(sampleMask(mask,(gx*c+gy*s)*scale+gpx,(-gx*s+gy*c)*scale+gpy)>=128){contact={x,y,at:p.at};break;}
+          }
+          if(contact){if(!run)run={...contact,end:p.at,count:1,method:'stroke-width'};else{run.end=p.at;run.count++;}}
+          else if(run){if(valid())return run;run=null;}
         }
-        if(contact){if(!run)run={...contact,end:p.at,count:1,method:'stroke-width'};else{run.end=p.at;run.count++;}}
-        else if(run){if(valid())return run;run=null;}
+        return valid()?run:null;
       }
-      return valid()?run:null;
+      return pass(size*.006)??pass(size*.008);
     }
     function analyze(group,review=false){
       const signature=JSON.stringify([group.cx,group.cy,group.baseSize,group.baseRotation,group.items,review]),old=cache.get(group);
@@ -4856,6 +4859,43 @@ globalThis.BabelianOCRUI={
   const cached=(indices,limit,cache)=>{if(!cache.has(limit))cache.set(limit,pointsFrom(indices,limit));return cache.get(limit);};
   out.points=limit=>cached(all,limit,pointCache);
   out.negativePoints=limit=>cached(negative,limit,negativeCache);
+  // Visit the same samples across scanlines before each bound checkpoint.
+  function probeStride(n){
+   const gcd=(a,b)=>b?gcd(b,a%b):a;
+   const target=Math.max(1,Math.round(n*.61803398875));
+   for(let d=0;;d++){
+    if(target-d>=1&&gcd(target-d,n)===1)return target-d;
+    if(gcd(target+d,n)===1)return target+d;
+   }
+  }
+  function probes(points){
+   const cache=new Map();
+   return limit=>{
+    if(cache.has(limit))return cache.get(limit);
+    const source=points(limit),n=source.length/2,out=new Float32Array(source.length);
+    const stride=probeStride(n);
+    for(let i=0,j=0;i<n;i++,j=(j+stride)%n){out[2*i]=source[2*j];out[2*i+1]=source[2*j+1];}
+    cache.set(limit,out);return out;
+   };
+  }
+  out.probePoints=probes(out.points);
+  out.probeNegativePoints=probes(out.negativePoints);
+  function probeData(points){
+   const cache=new Map();
+   return limit=>{
+    if(!cache.has(limit)){
+     const pts=points(limit),count=pts.length/2,px=new Float32Array(count),py=new Float32Array(count);
+     let maxR=0;
+     for(let i=0;i<count;i++){
+      px[i]=pts[i*2];py[i]=pts[i*2+1];maxR=Math.max(maxR,Math.hypot(px[i],py[i]));
+     }
+     cache.set(limit,{pts,px,py,count,maxR});
+    }
+    return cache.get(limit);
+   };
+  }
+  out.probeData=probeData(out.probePoints);
+  out.probeNegativeData=probeData(out.probeNegativePoints);
   // Bound only private, immutable alpha snapshots. Borrowed mutable alpha
   // keeps the original rectangle so an external pixel edit cannot stale a box.
   if(alpha!==providedAlpha){
@@ -4880,8 +4920,8 @@ globalThis.BabelianOCRUI={
   for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){const dx=x-fit.cx,dy=y-fit.cy;ink[y*w+x]=sample(template,(dx*c+dy*s)*scale+template.width*template.pivotX,(-dx*s+dy*c)*scale+template.height*template.pivotY);}
   return {width:w,height:h,ink};
  }
- function support(bitmap,pts,fit,baseMask=null,negativePts=null,minimum=null){
-  const c=Math.cos(rad(fit.rotation))*fit.size,s=Math.sin(rad(fit.rotation))*fit.size,w=bitmap.width,h=bitmap.height,a=bitmap.ink,b=baseMask?.ink;
+ function support(bitmap,pts,fit,baseMask=null,negativePts=null,minimum=null,c=Math.cos(rad(fit.rotation))*fit.size,s=Math.sin(rad(fit.rotation))*fit.size){
+  const w=bitmap.width,h=bitmap.height,a=bitmap.ink,b=baseMask?.ink;
   const count=pts.length/2;let sum=0,unique=0,un=0,visible=0;
   for(let i=0;i<pts.length;i+=2){
    const x=Math.round(fit.cx+pts[i]*c-pts[i+1]*s),y=Math.round(fit.cy+pts[i]*s+pts[i+1]*c);
@@ -4940,27 +4980,173 @@ globalThis.BabelianOCRUI={
   if(hit>=0){if(list[hit].score>=entry.score)return;list.splice(hit,1);}
   list.push(entry);list.sort((a,b)=>b.score-a.score);if(list.length>limit)list.length=limit;
  }
+ function probeFits(probe,cx,cy,size,w,h){
+  const margin=probe.maxR*size+1;
+  return Number.isFinite(margin)&&cx>=margin&&cx<=w-1-margin&&cy>=margin&&cy<=h-1-margin;
+ }
+ // Only the coarse entry points enable visibility and independent-ink gates.
+ // The inner loops share no mask-type or per-point checkpoint branches.
+ function fastLetterSeed(bitmap,probe,cx,cy,c,s,uFlag,minimum,size=Math.hypot(c,s)){
+  return supportLetterBound(bitmap,probe,cx,cy,c,s,size,uFlag,minimum,true);
+ }
+ function supportLetterBound(bitmap,probe,cx,cy,c,s,size,uFlag,minimum,seed=false){
+  const {width:w,height:h,ink}=bitmap,{px,py,count}=probe,cutoff=minimum-1e-12;
+  const inside=probeFits(probe,cx,cy,size,w,h),maxOob=seed?count-Math.ceil(count*.95-1e-12):Infinity;
+  let sum=0,unique=0,un=0,oob=0;
+  for(let start=0;start<count;start+=8){
+   const end=Math.min(start+8,count);
+   if(inside){
+    for(let i=start;i<end;i++){
+     const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+     const j=y*w+x,v=ink[j],f=uFlag[j];sum+=v;unique+=v*f;un+=f;
+    }
+   }else{
+    for(let i=start;i<end;i++){
+     const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+     if(x<0||x>=w||y<0||y>=h){if(++oob>maxOob)return null;continue;}
+     const j=y*w+x,v=ink[j],f=uFlag[j];sum+=v;unique+=v*f;un+=f;
+    }
+   }
+   const remaining=count-end,maxUnique=un+remaining;
+   if(seed&&maxUnique/count<.35-1e-12)return null;
+   if(!seed||end>=16){
+    const fullMax=(sum+remaining)/count,uniqueMax=maxUnique?(unique+remaining)/maxUnique:0;
+    if((fullMax*.25+uniqueMax*.75)*Math.min(1,maxUnique/count/.40)<cutoff)return null;
+   }
+  }
+  const full=sum/count,uniqueFraction=un/count,uniqueScore=un?unique/un:0,visible=(count-oob)/count;
+  const score=(full*.25+uniqueScore*.75)*Math.min(1,uniqueFraction/.40);
+  if(seed&&!(score>minimum&&uniqueFraction>.35&&visible>.95))return null;
+  return {score,support:full,uniqueSupport:uniqueScore,uniqueFraction,visible,negativeInk:0};
+ }
+ function fastBaseSeed(bitmap,probe,negProbe,cx,cy,c,s,size,minimum){
+  return supportBaseBound(bitmap,probe,negProbe,cx,cy,c,s,size,minimum,true);
+ }
+ function supportBaseBound(bitmap,probe,negProbe,cx,cy,c,s,size,minimum,seed=false){
+  const {width:w,height:h,ink}=bitmap,{px,py,count}=probe,cutoff=minimum-1e-12;
+  const inside=probeFits(probe,cx,cy,size,w,h),maxOob=seed?count-Math.ceil(count*.92-1e-12):Infinity;
+  let sum=0,oob=0;
+  for(let start=0;start<count;start+=8){
+   const end=Math.min(start+8,count);
+   if(inside){
+    for(let i=start;i<end;i++){
+     const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+     sum+=ink[y*w+x];
+    }
+   }else{
+    for(let i=start;i<end;i++){
+     const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+     if(x<0||x>=w||y<0||y>=h){if(++oob>maxOob)return null;continue;}
+     sum+=ink[y*w+x];
+    }
+   }
+   if((sum+(count-end))/count<cutoff)return null;
+  }
+  const visibleCount=count-oob,visible=visibleCount/count,full=sum/count;
+  if(seed&&!(visible>.92&&full>minimum))return null;
+  let score=full,negativeInk=0;
+  if(negProbe?.count&&full>.5){
+   const {px,py,count}=negProbe,inside=probeFits(negProbe,cx,cy,size,w,h);
+   for(let start=0;start<count;start+=8){
+    const end=Math.min(start+8,count);
+    if(inside){
+     for(let i=start;i<end;i++){
+      const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+      negativeInk+=ink[y*w+x];
+     }
+    }else{
+     for(let i=start;i<end;i++){
+      const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+      if(x>=0&&x<w&&y>=0&&y<h)negativeInk+=ink[y*w+x];
+     }
+    }
+    if(full-Math.max(0,negativeInk/count-.38)*.85<cutoff)return null;
+   }
+   negativeInk/=count;score-=Math.max(0,negativeInk-.38)*.85;
+  }
+  if(seed&&!(score>minimum))return null;
+  return {score,support:full,uniqueSupport:visibleCount?sum/visibleCount:0,uniqueFraction:visible,visible,negativeInk};
+ }
+ function rasterBenefit(template,p,bitmap,other,indices=null,values=null){
+  const {width:tw,height:th,ink}=template,{width:w,ink:observed}=bitmap;
+  const c=Math.cos(rad(p.rotation)),s=Math.sin(rad(p.rotation)),scale=tw/p.size;
+  const {x0,x1,y0,y1}=rasterBounds(template,p,bitmap,c,s,scale);
+  const px=tw*template.pivotX,py=th*template.pivotY;
+  let benefit=0;
+  for(let y=y0;y<=y1;y++){
+   const dy=y-p.cy,dys=dy*s,dyc=dy*c,row=y*w;
+   for(let x=x0;x<=x1;x++){
+    const dx=x-p.cx,tx=(dx*c+dys)*scale+px,ty=(-dx*s+dyc)*scale+py;
+    if(tx<0||ty<0||tx>tw-1||ty>th-1)continue;
+    const ix=tx|0,iy=ty|0,fx=tx-ix,fy=ty-iy,j=iy*tw+ix,xx=ix<tw-1?1:0,yy=iy<th-1?tw:0;
+    const v=ink[j]*(1-fx)*(1-fy)+ink[j+xx]*fx*(1-fy)+ink[j+yy]*(1-fx)*fy+ink[j+xx+yy]*fx*fy;
+    if(v<=.005)continue;
+    const at=row+x,before=other[at];
+    // Preserve covered pixels in the returned mask for subsequent slots.
+    if(indices){indices.push(at);values.push(v);}
+    if(v<=before)continue;
+    const target=observed[at];benefit+=(target-before)**2-(target-Math.max(before,v))**2;
+   }
+  }
+  return benefit;
+ }
  function create(assets){
   const baseTemplate=asset(assets.base,true),letters=Object.fromEntries(Object.entries(assets.letters).map(([k,v])=>[k,asset(v)]));
   const measureLocator=createLocatorOuter(assets.base,assets.path),bandMargin=assets.base.width*.025+1e-7;
   const containsLocator=(pose,locator)=>{const m=measureLocator(pose,locator);return !!m&&m.r<=m.outer+bandMargin;};
   const progress=(options,stage,value)=>options?.onProgress?.({stage,progress:value});
+  const bounded=new WeakMap();
+  function boundedInk(bitmap){
+   if(!bounded.has(bitmap))bounded.set(bitmap,bitmap.ink.every(v=>Number.isFinite(v)&&v>=0&&v<=1));
+   return bounded.get(bitmap);
+  }
+  // All production callers pass freshly rendered, read-only dilated masks.
+  const flagsByMask=new WeakMap();
+  function uniqueFlags(mask){
+   if(!flagsByMask.has(mask))flagsByMask.set(mask,Uint8Array.from(mask.ink,v=>v<.25?1:0));
+   return flagsByMask.get(mask);
+  }
   function refine(bitmap,template,initial,baseMask,options={}){
-   const pts=template.points(options.samples||240),bearing=options.bearingBase,negativePts=options.background?template.negativePoints(96):null;
-   const evaluate=f=>{
-    if(bearing){f.rotation=normalize(Math.atan2(f.cy-bearing.cy,f.cx-bearing.cx)*180/Math.PI-90+(f.delta??0));}
-    if(options.containsCenter&&!options.containsCenter(f))return {...f,score:-Infinity,support:0,uniqueSupport:0,uniqueFraction:0,visible:0,negativeInk:0};
-    return {...f,...support(bitmap,pts,f,baseMask,negativePts)};
-   };
-   let best=evaluate({...initial});
-   for(const step of options.steps||[4,2,1,.5]){
+   const probe=template.probeData(options.samples||240),negProbe=options.background?template.probeNegativeData(96):null;
+   const bearing=options.bearingBase,prune=options.coarsePruning!==false&&boundedInk(bitmap)&&!(baseMask&&negProbe);
+   const flags=prune&&baseMask?uniqueFlags(baseMask):null,steps=options.steps||[4,2,1,.5];
+   let best={...initial};
+   if(bearing)best.rotation=normalize(Math.atan2(best.cy-bearing.cy,best.cx-bearing.cx)*180/Math.PI-90+(best.delta??0));
+   const measured=options.containsCenter&&!options.containsCenter(best)
+    ?{score:-Infinity,support:0,uniqueSupport:0,uniqueFraction:0,visible:0,negativeInk:0}
+    :support(bitmap,probe.pts,best,baseMask,negProbe?.pts);
+   Object.assign(best,measured);
+   for(let si=0;si<steps.length;si++){
+    const step=steps[si],offsets=[-step,0,step],baseDelta=best.delta??0;
+    const floor=si===steps.length-1?(options.lastStepFloor??-Infinity):-Infinity;
     let next=best;
-    for(const dx of [-step,0,step])for(const dy of [-step,0,step])for(const ds of [-step,0,step])for(const da of [-step,0,step]){
-     if(!dx&&!dy&&!ds&&!da)continue;
-     const f={...best,cx:best.cx+dx,cy:best.cy+dy,size:best.size+ds};if(f.size<12)continue;
-     if(bearing)f.delta=clamp((best.delta??0)+da,-30,30);else f.rotation=normalize(best.rotation+da);
-     if(options.minSize&&f.size<options.minSize||options.maxSize&&f.size>options.maxSize)continue;
-     const cand=evaluate(f);if(cand.score>next.score)next=cand;
+    for(const dx of offsets)for(const dy of offsets){
+     const cx=best.cx+dx,cy=best.cy+dy;
+     if(options.containsCenter&&!options.containsCenter({cx,cy}))continue;
+     const angle=bearing?Math.atan2(cy-bearing.cy,cx-bearing.cx)*180/Math.PI-90:0;
+     // On a tie keep the old ds-then-da order, including a clamped -step
+     // which now shares the zero-angle evaluation. Earlier centres win ties.
+     let nextOrder=-1;
+     for(let ai=0;ai<3;ai++){
+      const da=offsets[ai],delta=bearing?clamp(baseDelta+da,-30,30):0;
+      if(bearing&&da!==0&&delta===baseDelta)continue;
+      const angleOrder=bearing&&da===0&&baseDelta===-30?0:ai;
+      const rotation=normalize(bearing?angle+delta:best.rotation+da);
+      const cos=Math.cos(rad(rotation)),sin=Math.sin(rad(rotation));
+      for(let di=0;di<3;di++){
+       const ds=offsets[di],size=best.size+ds;
+       if(!dx&&!dy&&!ds&&!da||size<12||options.minSize&&size<options.minSize||options.maxSize&&size>options.maxSize)continue;
+       const minimum=Math.max(next.score,floor),order=di*3+angleOrder;
+       let res;
+       if(!prune)res=support(bitmap,probe.pts,{cx,cy,size,rotation},baseMask,negProbe?.pts,null,cos*size,sin*size);
+       else if(flags)res=supportLetterBound(bitmap,probe,cx,cy,cos*size,sin*size,size,flags,minimum);
+       else res=supportBaseBound(bitmap,probe,negProbe,cx,cy,cos*size,sin*size,size,minimum);
+       if(res&&(res.score>next.score||res.score===next.score&&order<nextOrder)){
+        next={...best,cx,cy,size,rotation,...res};if(bearing)next.delta=delta;
+        nextOrder=order;
+       }
+      }
+     }
     }
     best=next;
    }return best;
@@ -5000,38 +5186,49 @@ globalThis.BabelianOCRUI={
      if(found.length)return found.sort((a,b)=>Math.abs(a.cy-b.cy)<Math.min(a.size,b.size)*.5?a.cx-b.cx:a.cy-b.cy);
     }
    }
-   const coarse=scaled(bitmap,options.coarseSide||192),target=dilate(coarse,1),pts=baseTemplate.points(96),negativePts=baseTemplate.negativePoints(64),b=inkBounds(coarse);
+   const coarse=scaled(bitmap,options.coarseSide||192),target=dilate(coarse,1),probe=baseTemplate.probeData(96),negProbe=baseTemplate.probeNegativeData(64),b=inkBounds(coarse);
    const maxDim=Math.max(b.width,b.height),sizes=[];
    for(let sz=Math.max(22,Math.min(b.width,b.height)*.22);sz<=maxDim*1.35;sz*=1.10)sizes.push(sz);
    // A five-pixel centre grid can step over an entire valid pose in a small,
    // densely overlaid base. Keep the same bounded candidate budget and final
    // pixel thresholds, but sample centres closely enough to preserve those poses.
-   const best=[],step=3,fastSeeds=options.coarsePruning!==false&&!target.ink.some(v=>!Number.isFinite(v)||v<0||v>1);
+   const best=[],step=3,fastSeeds=options.coarsePruning!==false&&boundedInk(target);
    for(let si=0;si<sizes.length;si++){
     const size=sizes[si];
     for(let rotation=-180;rotation<180;rotation+=15){
      const c=Math.cos(rad(rotation))*size,s=Math.sin(rad(rotation))*size;
      for(let cy=b.y;cy<=b.y+b.height;cy+=step)for(let cx=b.x;cx<=b.x+b.width;cx+=step){
       const floor=best.length>=64?Math.max(.52,best.at(-1).score):.52;
-      const m=fastSeeds?baseSeedSupport(target,pts,negativePts,cx,cy,c,s,floor):support(target,pts,{cx,cy,size,rotation},null,negativePts);
+      const m=fastSeeds?fastBaseSeed(target,probe,negProbe,cx,cy,c,s,size,floor):support(target,probe.pts,{cx,cy,size,rotation},null,negProbe.pts);
       if(m&&m.score>.52&&m.visible>.92)insertTop(best,{cx,cy,size,rotation,...m},64,10,15);
      }
     }
     progress(options,'base-coarse',(si+1)/sizes.length);
    }
    const medium=scaled(bitmap,384),near=dilate(medium,1),factor=medium.scale/coarse.scale,refined=[];
+   const exactByFirst=new Map(),bestByAnchor=new Map(),baseFloor=(options.baseThreshold??.81)-1e-9;
+   const poseKey=p=>[p.cx,p.cy,p.size,p.rotation].join("|");
    for(let i=0;i<best.length;i++){
     const p=best[i],initial={cx:p.cx*factor,cy:p.cy*factor,size:p.size*factor,rotation:p.rotation};
-    const first=refine(near,baseTemplate,initial,null,{samples:200,steps:[6,4,2,1],background:true});
-    let exact=refine(medium,baseTemplate,first,null,{samples:480,steps:[2,1,.5],background:true});
+    const first=refine(near,baseTemplate,initial,null,{samples:200,steps:[6,4,2,1],background:true,coarsePruning:options.coarsePruning});
+    const firstKey=poseKey(first);
+    let exact=exactByFirst.get(firstKey);
+    if(!exact){
+     exact=refine(medium,baseTemplate,first,null,{samples:480,steps:[2,1,.5],background:true,lastStepFloor:baseFloor,coarsePruning:options.coarsePruning});
+     exactByFirst.set(firstKey,exact);
+    }
     if(exact.score>=(options.baseThreshold??.81)&&exact.visible>.97){
      // A coarse angular shoulder can survive local descent in crowded ink.
      // Restart either side of the same supported pose; replace it only with a
      // stronger fully visible pixel fit. This never relaxes the admission floor.
-     const anchor=exact;
-     for(const delta of [-12,12]){
-      const alternate=refine(medium,baseTemplate,{...anchor,rotation:normalize(anchor.rotation+delta)},null,{samples:480,steps:[6,3,1,.5],background:true});
-      if(alternate.visible>.97&&alternate.score>exact.score)exact=alternate;
+     const anchor=exact,anchorKey=poseKey(anchor);
+     if(bestByAnchor.has(anchorKey))exact=bestByAnchor.get(anchorKey);
+     else{
+      for(const delta of [-12,12]){
+       const alternate=refine(medium,baseTemplate,{...anchor,rotation:normalize(anchor.rotation+delta)},null,{samples:480,steps:[6,3,1,.5],background:true,lastStepFloor:exact.score,coarsePruning:options.coarsePruning});
+       if(alternate.visible>.97&&alternate.score>exact.score)exact=alternate;
+      }
+      bestByAnchor.set(anchorKey,exact);
      }
     }
     if(exact.score>=(options.baseThreshold??.81)&&exact.visible>.97){
@@ -5064,32 +5261,50 @@ globalThis.BabelianOCRUI={
    // Denser starts retain the same per-letter proposal and refinement budgets.
    for(let cy=y0;cy<=y1;cy+=2)for(let cx=x0;cx<=x1;cx+=2){const m=measureLocator(baseSmall,{x:cx,y:cy});if(m&&m.r<=m.outer+bandMargin)locations.push({cx,cy,edge:m.r>m.outer+1e-7});}
    // Opt-out supports exact regression comparisons. Unbounded custom inputs
-   // keep full evaluation; only this letter stage uses the early-out bound.
+   // keep full evaluation.
    const coarseGate=options.coarsePruning===false||target.ink.some(v=>!Number.isFinite(v)||v<0||v>1)?null:.69;
+   const flags=coarseGate===null?null:uniqueFlags(baseSmallMask);
    const sizes=[.94,1,1.06].map(ratio=>defaultSize*ratio);
    for(const p of locations){const bearing=Math.atan2(p.cy-baseSmall.cy,p.cx-baseSmall.cx)*180/Math.PI-90;p.angles=[-25,-10,0,10,25].map(delta=>{const rotation=normalize(bearing+delta);return {delta,rotation,c:Math.cos(rad(rotation)),s:Math.sin(rad(rotation))};});}
    for(let li=0;li<letterNames.length;li++){
-    const letter=letterNames[li],pts=letters[letter].points(64),top=[],edgeTop=[];
+    const letter=letterNames[li],probe=letters[letter].probeData(64),top=[],edgeTop=[];
     for(const {cx,cy,edge,angles} of locations){
      for(const size of sizes)for(const angle of angles){
       const list=edge?edgeTop:top,floor=list.length>=8?Math.max(.69,list.at(-1).score):.69;
-      const m=coarseGate===null?support(target,pts,{cx,cy,size,rotation:angle.rotation,delta:angle.delta},baseSmallMask):seedSupport(target,pts,cx,cy,size,baseSmallMask,angle,floor);
+      const m=coarseGate===null?support(target,probe.pts,{cx,cy,size,rotation:angle.rotation,delta:angle.delta},baseSmallMask):fastLetterSeed(target,probe,cx,cy,angle.c*size,angle.s*size,flags,floor,size);
       if(m&&m.score>.69&&m.uniqueFraction>.35&&m.visible>.95)insertTop(list,{cx,cy,size,rotation:angle.rotation,delta:angle.delta,...m,letter},8,defaultSize*.30);
      }
     }
     proposals.push(...top,...edgeTop);progress(options,'letters-coarse',(li+1)/letterNames.length);
    }
    const factor=image.scale/coarse.scale,near=dilate(image,1),refined=[];
+   const settings={bearingBase:baseFine,minSize:baseFine.size*.33,maxSize:baseFine.size*.44,coarsePruning:options.coarsePruning};
+   const proposalSettings={...settings,samples:180,steps:[4,2,1]},rivalSettings={...settings,samples:150,steps:[4,2]};
+   const fineSettings={...settings,samples:420,steps:[2,1,.5]},fineByLetter=new Map();
+   const pruneFine=options.coarsePruning!==false&&boundedInk(image);
+   function finePose(letter,first,lastStepFloor){
+    if(!fineByLetter.has(letter))fineByLetter.set(letter,{fineExact:new Map(),fineBelow:new Map()});
+    const {fineExact,fineBelow}=fineByLetter.get(letter),key=[first.cx,first.cy,first.size,first.delta].join('|');
+    if(fineExact.has(key))return fineExact.get(key);
+    if(lastStepFloor!==-Infinity&&lastStepFloor>=fineBelow.get(key))return null;
+    const res=refine(image,letters[letter],first,baseFineMask,{...fineSettings,lastStepFloor});
+    if(lastStepFloor===-Infinity||res.score>lastStepFloor)fineExact.set(key,res);
+    else fineBelow.set(key,Math.max(fineBelow.get(key)??-Infinity,lastStepFloor));
+    return res;
+   }
    for(let i=0;i<proposals.length;i++){
     const p=proposals[i],template=letters[p.letter],initial={...p,cx:p.cx*factor,cy:p.cy*factor,size:p.size*factor};
-    const settings={samples:180,steps:[4,2,1],bearingBase:baseFine,minSize:baseFine.size*.33,maxSize:baseFine.size*.44};
-    let final=null;
-    // A coarse score can put the same spiral on the wrong angular shoulder.
-    // Independent angle restarts avoid freezing that winner during refinement.
-    for(const delta of [-25,-10,0,10,25]){
-     const first=refine(near,template,{...initial,delta},baseFineMask,settings);
-     const next=refine(image,template,first,baseFineMask,{...settings,samples:420,steps:[2,1,.5]});
-     if(containsLocator(baseFine,{x:next.cx,y:next.cy})&&(!final||next.score>final.score))final=next;
+    let final=null,finalIdx=Infinity;
+    const restarts=[-25,-10,0,10,25].map((delta,idx)=>({idx,first:refine(near,template,{...initial,delta},baseFineMask,proposalSettings)}));
+    if(pruneFine)restarts.sort((a,b)=>b.first.score-a.first.score||a.idx-b.idx);
+    for(const {first,idx} of restarts){
+     const floor=pruneFine?Math.max(.72,final?.score??.72):-Infinity;
+     let next=finePose(p.letter,first,floor);
+     // A cached ceiling can include equality. An earlier restart may win
+     // that tie, so require an exact result at the incumbent score.
+     if(!next&&idx<finalIdx&&final)next=finePose(p.letter,first,floor-1e-12);
+     if(next&&(!pruneFine||next.score>.72)&&(final===null||next.score>final.score||next.score===final.score&&idx<finalIdx)
+       &&containsLocator(baseFine,{x:next.cx,y:next.cy})){final=next;finalIdx=idx;}
     }
     if(final&&final.score>.72&&final.uniqueFraction>.35)refined.push({...final,letter:p.letter});
     progress(options,'letters-refine',(i+1)/Math.max(1,proposals.length));
@@ -5103,7 +5318,7 @@ globalThis.BabelianOCRUI={
     // This is a proposal floor only; it never lowers the confirmation floor.
     const confirmationFloor=options.letterThreshold??.86;
     if(p.score<Math.min(confirmationFloor,.78)||p.visible<.97)continue;
-    const points=letters[p.letter].points(420),novel=support(image,points,p,{width:image.width,height:image.height,ink:explained});
+    const points=letters[p.letter].probePoints(420),novel=support(image,points,p,{width:image.width,height:image.height,ink:explained});
     if(novel.uniqueFraction<.24||novel.uniqueSupport<.70)continue;
     const weakProposal=p.score<confirmationFloor||novel.uniqueSupport<.78;
     const alternatives=refined.filter(v=>Math.hypot(v.cx-p.cx,v.cy-p.cy)<p.size*.35),distinct=[],rivals=[];
@@ -5111,8 +5326,8 @@ globalThis.BabelianOCRUI={
     // classes pruned by the global coarse search; a missing runner-up is not confidence.
     for(const letter of letterNames){
      let alternate=alternatives.filter(v=>v.letter===letter).sort((a,b)=>b.score-a.score)[0]||null;
-     const first=refine(near,letters[letter],{...p,letter},baseFineMask,{samples:150,steps:[4,2],bearingBase:baseFine,minSize:baseFine.size*.33,maxSize:baseFine.size*.44});
-     const next=refine(image,letters[letter],first,baseFineMask,{samples:420,steps:[2,1,.5],bearingBase:baseFine,minSize:baseFine.size*.33,maxSize:baseFine.size*.44});
+     const first=refine(near,letters[letter],{...p,letter},baseFineMask,rivalSettings);
+     const next=finePose(letter,first,-Infinity);
      // A stronger excluded rival is still evidence of ambiguity. Removing its
      // locator must not turn a near-boundary wrong letter into a confident one.
      rivals.push({...next,letter,score:Math.max(alternate?.score??0,next.score),outside:!containsLocator(baseFine,{x:next.cx,y:next.cy})});
@@ -5151,9 +5366,12 @@ globalThis.BabelianOCRUI={
     return {...c,indices:Uint32Array.from(indices),values:Float32Array.from(values)};
    }));
    const selected=pool.map(cs=>cs[0]);
-   function rank(slot){
+   function otherInk(slot){
     const other=bm.slice();
     selected.forEach((p,i)=>{if(i!==slot)for(let k=0;k<p.indices.length;k++){const j=p.indices[k];other[j]=Math.max(other[j],p.values[k]);}});
+    return other;
+   }
+   function rank(slot,other=otherInk(slot)){
     return pool[slot].map(p=>{let benefit=0;
      for(let k=0;k<p.indices.length;k++){const j=p.indices[k],before=other[j],after=Math.max(before,p.values[k]),target=bitmap.ink[j];benefit+=(target-before)**2-(target-after)**2;}
      return {...p,benefit};
@@ -5162,36 +5380,13 @@ globalThis.BabelianOCRUI={
    for(let pass=0;pass<3;pass++)for(let i=0;i<selected.length;i++)selected[i]=rank(i).find(p=>!p.outside)||emptyPose;
 
    // Bounded pixel-objective coordinate descent; labels/centres are never supplied.
-   function renderedBenefit(p,other){
-    const template=p.letter?letters[p.letter]:baseTemplate,w=bitmap.width;
-    const c=Math.cos(rad(p.rotation)),s=Math.sin(rad(p.rotation)),scale=template.width/p.size;
-    let benefit=0;
-    const {x0,x1,y0,y1}=rasterBounds(template,p,bitmap,c,s,scale);
-    const px=template.width*template.pivotX,py=template.height*template.pivotY;
-    for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
-     const dx=x-p.cx,dy=y-p.cy,v=sample(template,(dx*c+dy*s)*scale+px,(-dx*s+dy*c)*scale+py);
-     if(v<=.005)continue;const j=y*w+x,before=other[j],after=Math.max(before,v),target=bitmap.ink[j];
-     benefit+=(target-before)**2-(target-after)**2;
-    }
-    return benefit;
-   }
+   const renderedBenefit=(p,other)=>rasterBenefit(p.letter?letters[p.letter]:baseTemplate,p,bitmap,other);
    function rendered(p,other){
-    const template=p.letter?letters[p.letter]:baseTemplate,indices=[],values=[],w=bitmap.width;
-    const c=Math.cos(rad(p.rotation)),s=Math.sin(rad(p.rotation)),scale=template.width/p.size;
-    let benefit=0;
-    const {x0,x1,y0,y1}=rasterBounds(template,p,bitmap,c,s,scale);
-    const px=template.width*template.pivotX,py=template.height*template.pivotY;
-    for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
-     const dx=x-p.cx,dy=y-p.cy,v=sample(template,(dx*c+dy*s)*scale+px,(-dx*s+dy*c)*scale+py);
-     if(v<=.005)continue;const j=y*w+x,before=other[j],after=Math.max(before,v),target=bitmap.ink[j];
-     benefit+=(target-before)**2-(target-after)**2;indices.push(j);values.push(v);
-    }
+    const indices=[],values=[],benefit=rasterBenefit(p.letter?letters[p.letter]:baseTemplate,p,bitmap,other,indices,values);
     return {...p,benefit,indices:Uint32Array.from(indices),values:Float32Array.from(values)};
    }
-
    function polish(passes){   for(let pass=0;pass<passes;pass++)for(let slot=0;slot<selected.length;slot++){
-    const other=bm.slice();selected.forEach((p,i)=>{if(i!==slot)for(let k=0;k<p.indices.length;k++){const j=p.indices[k];other[j]=Math.max(other[j],p.values[k]);}});
-    const alternatives=rank(slot).slice(0,3);
+    const other=otherInk(slot),alternatives=rank(slot,other).slice(0,3);
     for(const initial of alternatives){
      let best={...initial,benefit:renderedBenefit(initial,other)};
      for(const step of [1,.5,.25])for(let repeat=0;repeat<2;repeat++){
@@ -5213,7 +5408,7 @@ globalThis.BabelianOCRUI={
      best={...best,...measured};
      const index=pool[slot].findIndex(p=>p.letter===initial.letter&&!!p.outside===!!initial.outside);if(index>=0)pool[slot][index]=best;
     }
-    selected[slot]=rank(slot).find(p=>!p.outside)||emptyPose;
+    selected[slot]=rank(slot,other).find(p=>!p.outside)||emptyPose;
    }
 }
    polish(2);
@@ -5270,7 +5465,7 @@ globalThis.BabelianOCRUI={
    const fixed={cx:base?.cx,cy:base?.cy,size:base?.baseSize??base?.size,rotation:base?.baseRotation??base?.rotation??0};
    if(!Object.values(fixed).every(finite)||fixed.size<=0)throw Error('区域识别需要有效的大螺旋定位。');
    if(!region||!['x','y','width','height'].every(k=>finite(region[k]))||region.width<=0||region.height<=0)throw Error('请选择有效的识别区域。');
-   const allowedOptions=new Set(['onProgress','cancelled','maxCandidates','seedLimit']);
+   const allowedOptions=new Set(['onProgress','cancelled','maxCandidates','seedLimit','coarsePruning']);
    if(!options||Object.keys(options).some(k=>!allowedOptions.has(k)))throw Error('不支持的区域识别选项。');
    for(const k of ['onProgress','cancelled'])if(options[k]!==undefined&&typeof options[k]!=='function')throw Error('无效的区域识别回调。');
    const limit=options.maxCandidates??12,seeds=options.seedLimit??6;
@@ -5308,14 +5503,15 @@ globalThis.BabelianOCRUI={
     const bearing=Math.atan2(p.cy-coarseBase.cy,p.cx-coarseBase.cx)*180/Math.PI-90;
     p.angles=[-30,-20,-10,0,10,20,30].map(delta=>{const rotation=normalize(bearing+delta);return {delta,rotation,c:Math.cos(rad(rotation)),s:Math.sin(rad(rotation))};});
    }
-   const names=Object.keys(letters),proposals=[];
+   const names=Object.keys(letters),proposals=[],fastSeeds=options.coarsePruning!==false&&boundedInk(target);
+   const flags=fastSeeds?uniqueFlags(coarseMask):null;
    for(let n=0;n<names.length;n++){
-    check();const letter=names[n],pts=letters[letter].points(96),top=[];
+    check();const letter=names[n],probe=letters[letter].probeData(96),top=[];
     for(const {cx,cy,angles} of centres){
      for(const size of sizes)for(const angle of angles){
       const floor=top.length>=seeds?Math.max(.69,top.at(-1).score):.69;
-      const m=seedSupport(target,pts,cx,cy,size,coarseMask,angle,floor);
-      if(m)insertTop(top,{cx,cy,size,rotation:angle.rotation,delta:angle.delta,...m,letter},seeds,coarseBase.size*.055,15);
+      const m=fastSeeds?fastLetterSeed(target,probe,cx,cy,angle.c*size,angle.s*size,flags,floor,size):support(target,probe.pts,{cx,cy,size,rotation:angle.rotation},coarseMask);
+      if(m&&m.score>floor&&m.uniqueFraction>.35&&m.visible>.95)insertTop(top,{cx,cy,size,rotation:angle.rotation,delta:angle.delta,...m,letter},seeds,coarseBase.size*.055,15);
      }
     }
     proposals.push(...top);progress(options,'region-coarse',(n+1)/Math.max(1,names.length));
@@ -5324,7 +5520,7 @@ globalThis.BabelianOCRUI={
    const factor=image.scale/coarse.scale,refined=[];
    for(let i=0;i<proposals.length;i++){
     check();const p=proposals[i],initial={...p,cx:p.cx*factor,cy:p.cy*factor,size:p.size*factor};
-    const settings={samples:180,steps:[4,2,1],bearingBase:imageBase,minSize:imageBase.size*.33,maxSize:imageBase.size*.44,containsCenter:fineAllowed};
+    const settings={samples:180,steps:[4,2,1],bearingBase:imageBase,minSize:imageBase.size*.33,maxSize:imageBase.size*.44,containsCenter:fineAllowed,coarsePruning:options.coarsePruning};
     const first=refine(near,letters[p.letter],initial,fineMask,settings);
     const next=refine(image,letters[p.letter],first,fineMask,{...settings,samples:420,steps:[2,1,.5,.25]});
     if(fineAllowed(next)&&next.score>.72&&next.uniqueFraction>.35&&next.visible>.95)refined.push({...next,letter:p.letter});
@@ -5333,14 +5529,7 @@ globalThis.BabelianOCRUI={
    diagnostics.refined=refined.length;
    // Compare a full rendered glyph against the untouched crop, excluding base ink.
    // Additional glyphs may overlap this region: this is evidence, never auto-acceptance.
-   function pixelBenefit(p){
-    const template=letters[p.letter],c=Math.cos(rad(p.rotation)),s=Math.sin(rad(p.rotation)),scale=template.width/p.size;let benefit=0;
-    const {x0,x1,y0,y1}=rasterBounds(template,p,image,c,s,scale),px=template.width*template.pivotX,py=template.height*template.pivotY;
-    for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
-     const dx=x-p.cx,dy=y-p.cy,v=sample(template,(dx*c+dy*s)*scale+px,(-dx*s+dy*c)*scale+py);if(v<=.005)continue;
-     const at=y*image.width+x,before=baseInk[at],after=Math.max(before,v),observed=image.ink[at];benefit+=(observed-before)**2-(observed-after)**2;
-    }return benefit;
-   }
+   const pixelBenefit=p=>rasterBenefit(letters[p.letter],p,image,baseInk);
    let ranked=refined.map(p=>({...p,benefit:pixelBenefit(p)})).filter(p=>p.benefit>0).sort((a,b)=>b.benefit-a.benefit);
    const distinct=[];for(const p of ranked)if(!distinct.some(q=>q.letter===p.letter&&Math.hypot(q.cx-p.cx,q.cy-p.cy)<Math.min(q.size,p.size)*.08))distinct.push(p);
    ranked=distinct.slice(0,Math.max(limit,16));
@@ -5357,7 +5546,7 @@ globalThis.BabelianOCRUI={
      }
      if(next===best)break;best=next;
     }
-    ranked[n]={...best,...support(image,letters[best.letter].points(420),best,{width:image.width,height:image.height,ink:baseInk})};
+    ranked[n]={...best,...support(image,letters[best.letter].probePoints(420),best,{width:image.width,height:image.height,ink:baseInk})};
     progress(options,'region-verify',(n+1)/Math.max(1,ranked.length));
    }
    ranked.sort((a,b)=>b.benefit-a.benefit);
@@ -5395,7 +5584,12 @@ globalThis.BabelianOCRUI={
 (function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.SirenScan=api;})(globalThis,function(){
   'use strict';
   function runWorker(){
-    let cachedEngine=null;
+    let cachedEngine=null,cachedTemplateId;
+    function init(data){
+      if(data.templateId===undefined||data.templateId!==cachedTemplateId||!cachedEngine){
+        cachedEngine=SirenRecognition.create(data.templates);cachedTemplateId=data.templateId;
+      }
+    }
     const send=(msg,transfers)=>{if(transfers?.length){try{self.postMessage(msg,transfers);return;}catch(_){}}self.postMessage(msg);};
     const fitTask=(engine,task,report)=>{
       const {slot,x,y,width,height,ink,hint,count}=task;
@@ -5414,14 +5608,14 @@ globalThis.BabelianOCRUI={
     self.onmessage=event=>{
       try{
         const data=event.data,report=p=>self.postMessage({progress:p});
-        if(data.phase==='init'){cachedEngine=SirenRecognition.create(data.templates);return;}
+        if(data.phase==='init'){init(data);return;}
         if(data.phase==='fit'){
           if(!cachedEngine)throw Error('并行识别进程尚未初始化。');
           const group=fitTask(cachedEngine,data.task,report);
           self.postMessage({taskResult:{slot:data.task.slot,group}});return;
         }
-        const {templates,image,operation,limit=20,base,region,reuse,parallel=false}=data;
-        cachedEngine=SirenRecognition.create(templates);
+        const {image,operation,limit=20,base,region,reuse,parallel=false}=data;
+        init(data);
         const bitmap=cachedEngine.binarize(image);
         if(operation==='deep'){self.postMessage({result:cachedEngine.deepRegion(bitmap,base,region,{onProgress:report})});return;}
         const hints=reuse?.hints||(operation==='fit'?[null]:cachedEngine.detectGroups(bitmap,{onProgress:report}));
@@ -5493,7 +5687,7 @@ globalThis.BabelianOCRUI={
       bytes:()=>bytes
     };
   }
-  function cacheKey(payload,budget,pool){
+  function exactKey(value,budget,pool){
     let bytes=0,metaBytes=0;const parts=[];
     function visit(v){
       if(v===null)return ['null'];
@@ -5508,23 +5702,39 @@ globalThis.BabelianOCRUI={
       return ['object',Object.keys(v).map(k=>[k,visit(v[k])])];
     }
     try{
-      const image=payload.image,normalized={...payload,image:{width:image.width,height:image.height,data:image.data}},description=JSON.stringify(visit(normalized));
+      const description=JSON.stringify(visit(value));
       bytes+=description.length*2;metaBytes+=description.length*2;if(bytes>budget)return null;return {description,parts,bytes,metaBytes};
     }catch(_){return null;}
   }
+  function cacheKey(payload,budget,pool){
+    const image=payload?.image;if(!image)return null;
+    return exactKey({...payload,image:{width:image.width,height:image.height,data:image.data}},budget,pool);
+  }
   function sameKey(a,b){return a.description===b.description&&a.parts.length===b.parts.length&&a.parts.every((p,n)=>equalBytes(p.bytes,b.parts[n].bytes));}
   function clone(v){if(v===null||typeof v!=='object')return v;if(ArrayBuffer.isView(v))return v.slice();if(Array.isArray(v))return v.map(clone);return Object.fromEntries(Object.entries(v).map(([k,value])=>[k,clone(value)]));}
-  function create({engineSource,onProgress=()=>{},WorkerClass=globalThis.Worker,cacheBytes=32*1024*1024,cacheEntries=3,maxWorkers}={}){
+  function create({engineSource,onProgress=()=>{},WorkerClass=globalThis.Worker,cacheBytes=32*1024*1024,cacheEntries=3,maxWorkers,reuseWorkers=false}={}){
     let active=null,hits=0,reusedGroups=0;const cache=[],pool=createBytePool();
+    const idle=[],workerTemplates=new WeakMap();
+    let templateKey=null,templateSnapshot=null,templateId=0;
     cacheBytes=Math.max(0,Number.isFinite(cacheBytes)?cacheBytes:0);cacheEntries=Math.max(0,Math.floor(Number.isFinite(cacheEntries)?cacheEntries:0));
     const hw=typeof globalThis.navigator!=='undefined'&&Number.isFinite(globalThis.navigator.hardwareConcurrency)?globalThis.navigator.hardwareConcurrency:1;
     const workerLimit=Math.max(1,Math.min(4,Math.floor(Number.isFinite(maxWorkers)?maxWorkers:hw)));
     const total=()=>pool.bytes()+cache.reduce((n,e)=>n+e.metaBytes,0);
     function trim(){while(cache.length&&(cache.length>cacheEntries||total()>cacheBytes))pool.release(cache.shift().key.parts);}
     function update(entry){if(!entry||!cache.includes(entry))return;entry.metaBytes=entry.key.metaBytes+JSON.stringify([entry.hints,entry.groups,entry.result]).length*2;trim();}
-    function cancel(){if(!active)return;const old=active;active=null;old.worker.terminate();old.reject(Error('已取消识别；原有解读未改变。'));}
+    function releaseIdle(){
+      for(const w of idle.splice(0)){w.onerror=null;w.terminate();}
+      templateKey=null;templateSnapshot=null;
+    }
+    function stop(error){
+      releaseIdle();
+      if(active){const old=active;active=null;old.worker.terminate();old.reject(error);}
+    }
+    function cancel(){stop(Error('已取消识别；原有解读未改变。'));}
+    const workerError=()=>Error('本机识别进程失败；请换用较小图片后重试。');
+    const idleError=()=>stop(workerError());
     function run(payload,{onGroup=()=>{}}={}){
-      cancel();
+      if(active)cancel();
       return new Promise((resolve,reject)=>{
         const key=cacheEntries&&cacheBytes?cacheKey(payload,cacheBytes,pool):null;
         let entry=key?cache.find(e=>sameKey(key,e.key)):null;
@@ -5543,19 +5753,46 @@ globalThis.BabelianOCRUI={
           };timer=setTimeout(()=>step(0),0);return;
         }
         if(!WorkerClass){reject(Error('当前浏览器不支持本机后台识别，请使用支持 Web Worker 的浏览器。'));return;}
-        const source=workerSource(engineSource),spawn=()=>{
+        const spawn=()=>{
+          if(idle.length)return idle.pop();
           let url;
-          try{url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));return new WorkerClass(url);}
+          try{url=URL.createObjectURL(new Blob([workerSource(engineSource)],{type:'text/javascript'}));return new WorkerClass(url);}
           finally{if(url)URL.revokeObjectURL(url);}
+        };
+        const useParallel=workerLimit>1&&payload.operation==='detect';
+        if(reuseWorkers){
+          const key=exactKey(payload.templates,Infinity,pool);
+          // Helpers start asynchronously. Give every worker the template
+          // snapshot associated with this ID even if the caller edits a view.
+          if(!key||!templateKey||!sameKey(templateKey,key)){
+            try{templateSnapshot=typeof structuredClone==='function'?structuredClone(payload.templates):clone(payload.templates);}
+            catch(error){releaseIdle();reject(error);return;}
+            templateKey=key;templateId++;
+          }
+        }
+        const initMessage=(w,msg)=>{
+          if(reuseWorkers){
+            msg.templateId=templateId;
+            if(workerTemplates.get(w)===templateId)delete msg.templates;
+            else{msg.templates=templateSnapshot;workerTemplates.set(w,templateId);}
+          }
+          return msg;
         };
         const post=(w,msg,transfers)=>{if(transfers?.length){try{w.postMessage(msg,transfers);return;}catch(_){}}w.postMessage(msg);};
         let worker;
-        try{worker=spawn();}catch(_){reject(Error('无法启动本机识别，请检查浏览器是否允许本地 Worker。'));return;}
+        try{worker=spawn();}catch(_){releaseIdle();reject(Error('无法启动本机识别，请检查浏览器是否允许本地 Worker。'));return;}
         const workers=[worker];
         const terminateAll=()=>{for(const w of workers)try{w.terminate();}catch(_){}};
         const job={worker:{terminate:terminateAll},reject};active=job;
-        const finish=(error,result)=>{if(active!==job)return;active=null;terminateAll();if(error)reject(error);else resolve(result);};
-        const useParallel=workerLimit>1&&payload.operation==='detect';
+        const finish=(error,result)=>{
+          if(active!==job)return;
+          active=null;
+          if(error){releaseIdle();terminateAll();reject(error);return;}
+          if(reuseWorkers){
+            for(const w of workers){w.onmessage=null;w.onerror=idleError;idle.push(w);}
+          }else terminateAll();
+          resolve(result);
+        };
         let parallel=false,totalCount=0,nextEmit=0,queue=[],slotResults=null,doneSlots=null,cachedSlots=null;
         const dispatchNext=w=>{
           if(active!==job||!queue.length)return;
@@ -5594,7 +5831,7 @@ globalThis.BabelianOCRUI={
               else if(e.data.taskResult)completeSlot(e.data.taskResult.slot,e.data.taskResult.group,w);
             }catch(error){finish(error);}
           };
-          w.onerror=()=>finish(Error('本机识别进程失败；请换用较小图片后重试。'));
+          w.onerror=()=>finish(workerError());
         };
         worker.onmessage=e=>{
           if(active!==job)return;
@@ -5617,7 +5854,7 @@ globalThis.BabelianOCRUI={
                 let helper;
                 try{helper=spawn();}catch(_){break;}
                 workers.push(helper);attachHelper(helper);
-                helper.postMessage({phase:'init',templates:payload.templates});
+                helper.postMessage(initMessage(helper,{phase:'init',templates:payload.templates}));
                 dispatchNext(helper);
               }
             }else if(e.data.primaryDone){
@@ -5630,15 +5867,15 @@ globalThis.BabelianOCRUI={
             else {if(entry){entry.result=clone(e.data.result);entry.complete=true;update(entry);}finish(null,e.data.result);}
           }catch(error){finish(error);}
         };
-        worker.onerror=()=>finish(Error('本机识别进程失败；请换用较小图片后重试。'));
+        worker.onerror=()=>finish(workerError());
         try{
           const msg=entry?.hints?{...payload,reuse:{hints:entry.hints,groups:entry.groups}}:{...payload};
           if(useParallel)msg.parallel=true;
-          worker.postMessage(msg);
+          worker.postMessage(initMessage(worker,msg));
         }catch(e){finish(e);}
       });
     }
-    return {run,cancel,clearCache:()=>{cache.splice(0);pool.clear();},cacheInfo:()=>({entries:cache.length,bytes:total(),maxBytes:cacheBytes,hits,reusedGroups,maxWorkers:workerLimit})};
+    return {run,cancel,dispose:cancel,clearCache:()=>{cache.splice(0);pool.clear();},cacheInfo:()=>({entries:cache.length,bytes:total(),maxBytes:cacheBytes,hits,reusedGroups,maxWorkers:workerLimit})};
   }
   return {create,workerSource};
 });
@@ -5670,11 +5907,12 @@ globalThis.SirenUI={mount({assets,path,wordData,textFormatter,notify}){
   const keyboardImages=[];
   const manualImages=new Map(),overlapSources=new Map(),overlapCache=new WeakMap();let overlapEngine=null;
   const groupViews=new Map(),imageIds=new WeakMap();let imageSerial=0,imageSweep=null,matchToken=null,matchSignature='';
-  const scan=SirenScan.create({engineSource:SirenRecognition.workerSource(),onProgress:p=>{
+  const scan=SirenScan.create({reuseWorkers:true,engineSource:SirenRecognition.workerSource(),onProgress:p=>{
     const stages={'cached':'复用相同图片的计算','base-regions':'分割大螺旋','base-windows':'分窗寻找大螺旋','base-coarse':'寻找大螺旋','base-refine':'对齐大螺旋','group':'匹配分组','letters-coarse':'比较26个字形','letters-refine':'微调字形位置与大小','letters-joint':'整组像素核验','letters-complete':'整理候选'};
     const regionStages={'region-coarse':'细搜定位与字形','region-refine':'精调候选','region-verify':'原图像素核验'};
     $(missing?.running?'siren-missing-status':deep?.running?'siren-deep-status':'siren-scan-status').textContent=(p.index?'第 '+p.index+'/'+p.count+' 组 · ':'')+(p.parallel>1?p.parallel+'线程并行 · ':'')+(stages[p.stage]||regionStages[p.stage]||'正在匹配')+' '+Math.round((p.progress||0)*100)+'%';
   }});
+  window.addEventListener('pagehide',()=>scan.dispose?.());
   const revisions={generate:0,review:0},savedRevisions={generate:0,review:0};
   const backgrounds=SirenMemory.createImageCache(image,scheduleImageSweep),drafts={generate:null,review:null},formatter=textFormatter||BabelianTextFormat.create(wordData);
   drafts.generate=SirenFormat.createDraft(formatter,BabelianTextFormat);drafts.review=SirenFormat.createDraft(formatter,BabelianTextFormat);
@@ -6641,7 +6879,7 @@ globalThis.SirenUI={mount({assets,path,wordData,textFormatter,notify}){
         const b=button('',()=>pick(letter)),img=document.createElement('img');img.src=assets.letters[letter].src;img.alt='';keyboardImages.push(img);const label=document.createElement('span');label.textContent=letter;b.append(img,label);b.title='塞壬字母 '+letter;b.setAttribute('aria-label','塞壬字母 '+letter);$('siren-keyboard').append(b);
       }render();note('');
     }).catch(e=>note('塞壬语素材加载失败：'+e.message+' 请检查模块素材是否完整。'));
-  return {setMode:switchMode,refresh:()=>{if(ready)render();},pause:()=>{const active=!$('panel-siren').hidden||!!drag||contactMode||!!deep||!!missing||!!scanPreview||scanBusy||located.length>0;stopDemo(true);setPrecisionOpen(false);cancelScan();clearMissing();sourceTicket++;sourceLoading=false;translation.cancel();drag=null;contactMode=false;showKeyboard(false);if(ready&&active)changed();},ready:loaded,snapshot:()=>JSON.parse(JSON.stringify(doc()))};
+  return {setMode:switchMode,refresh:()=>{if(ready)render();},pause:()=>{const active=!$('panel-siren').hidden||!!drag||contactMode||!!deep||!!missing||!!scanPreview||scanBusy||located.length>0;stopDemo(true);setPrecisionOpen(false);cancelScan();scan.dispose?.();clearMissing();sourceTicket++;sourceLoading=false;translation.cancel();drag=null;contactMode=false;showKeyboard(false);if(ready&&active)changed();},ready:loaded,snapshot:()=>JSON.parse(JSON.stringify(doc()))};
 }};
 
   (function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.LanguageNavigation=api;})(globalThis,function(){

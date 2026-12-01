@@ -15,11 +15,12 @@ globalThis.SirenUI={mount({assets,path,wordData,textFormatter,notify}){
   const keyboardImages=[];
   const manualImages=new Map(),overlapSources=new Map(),overlapCache=new WeakMap();let overlapEngine=null;
   const groupViews=new Map(),imageIds=new WeakMap();let imageSerial=0,imageSweep=null,matchToken=null,matchSignature='';
-  const scan=SirenScan.create({engineSource:SirenRecognition.workerSource(),onProgress:p=>{
+  const scan=SirenScan.create({reuseWorkers:true,engineSource:SirenRecognition.workerSource(),onProgress:p=>{
     const stages={'cached':'复用相同图片的计算','base-regions':'分割大螺旋','base-windows':'分窗寻找大螺旋','base-coarse':'寻找大螺旋','base-refine':'对齐大螺旋','group':'匹配分组','letters-coarse':'比较26个字形','letters-refine':'微调字形位置与大小','letters-joint':'整组像素核验','letters-complete':'整理候选'};
     const regionStages={'region-coarse':'细搜定位与字形','region-refine':'精调候选','region-verify':'原图像素核验'};
     $(missing?.running?'siren-missing-status':deep?.running?'siren-deep-status':'siren-scan-status').textContent=(p.index?'第 '+p.index+'/'+p.count+' 组 · ':'')+(p.parallel>1?p.parallel+'线程并行 · ':'')+(stages[p.stage]||regionStages[p.stage]||'正在匹配')+' '+Math.round((p.progress||0)*100)+'%';
   }});
+  window.addEventListener('pagehide',()=>scan.dispose?.());
   const revisions={generate:0,review:0},savedRevisions={generate:0,review:0};
   const backgrounds=SirenMemory.createImageCache(image,scheduleImageSweep),drafts={generate:null,review:null},formatter=textFormatter||BabelianTextFormat.create(wordData);
   drafts.generate=SirenFormat.createDraft(formatter,BabelianTextFormat);drafts.review=SirenFormat.createDraft(formatter,BabelianTextFormat);
@@ -986,5 +987,5 @@ globalThis.SirenUI={mount({assets,path,wordData,textFormatter,notify}){
         const b=button('',()=>pick(letter)),img=document.createElement('img');img.src=assets.letters[letter].src;img.alt='';keyboardImages.push(img);const label=document.createElement('span');label.textContent=letter;b.append(img,label);b.title='塞壬字母 '+letter;b.setAttribute('aria-label','塞壬字母 '+letter);$('siren-keyboard').append(b);
       }render();note('');
     }).catch(e=>note('塞壬语素材加载失败：'+e.message+' 请检查模块素材是否完整。'));
-  return {setMode:switchMode,refresh:()=>{if(ready)render();},pause:()=>{const active=!$('panel-siren').hidden||!!drag||contactMode||!!deep||!!missing||!!scanPreview||scanBusy||located.length>0;stopDemo(true);setPrecisionOpen(false);cancelScan();clearMissing();sourceTicket++;sourceLoading=false;translation.cancel();drag=null;contactMode=false;showKeyboard(false);if(ready&&active)changed();},ready:loaded,snapshot:()=>JSON.parse(JSON.stringify(doc()))};
+  return {setMode:switchMode,refresh:()=>{if(ready)render();},pause:()=>{const active=!$('panel-siren').hidden||!!drag||contactMode||!!deep||!!missing||!!scanPreview||scanBusy||located.length>0;stopDemo(true);setPrecisionOpen(false);cancelScan();scan.dispose?.();clearMissing();sourceTicket++;sourceLoading=false;translation.cancel();drag=null;contactMode=false;showKeyboard(false);if(ready&&active)changed();},ready:loaded,snapshot:()=>JSON.parse(JSON.stringify(doc()))};
 }};

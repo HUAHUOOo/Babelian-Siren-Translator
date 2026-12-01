@@ -48,28 +48,31 @@
     function earlierStrokeContact(points,group,item,before){
       const baseMask=masks.base,glyph=letters[item.letter],mask=masks[item.letter];
       if(!baseMask?.alpha||!glyph||!mask)return null;
-      const size=group.baseSize??500,radius=size*.006,minSpan=Math.max(.5,size*.004),angle=rad(item.rotation),c=Math.cos(angle),s=Math.sin(angle),scale=glyph.width/item.size;
+      const size=group.baseSize??500,minSpan=Math.max(.5,size*.004),angle=rad(item.rotation),c=Math.cos(angle),s=Math.sin(angle),scale=glyph.width/item.size;
       const baseAngle=rad(group.baseRotation??0),bc=Math.cos(baseAngle),bs=Math.sin(baseAngle),baseScale=base.width/size;
       const bpx=base.width*base.pivotX,bpy=base.height*base.pivotY,gpx=glyph.width*glyph.pivotX,gpy=glyph.height*glyph.pivotY;
       // Only a narrow normal section of the actual base ink is admissible:
       // this is not an inflated letter box or an unconditional proximity hit.
-      const offsets=[0,-.25,.25,-.5,.5,-.75,.75,-1,1];let lo=0,hi=0,run=null;
-      const valid=()=>run&&run.count>=4&&run.end-run.at>=minSpan;
-      for(let k=0;k<points.length;k++){
-        const p=points[k];if(p.at>=before)break;
-        while(lo<k&&points[lo].at<p.at-radius)lo++;
-        hi=Math.max(hi,k);while(hi<points.length-1&&points[hi].at<p.at+radius)hi++;
-        const dx=points[hi].x-points[lo].x,dy=points[hi].y-points[lo].y,length=Math.hypot(dx,dy);let contact=null;
-        if(length>1e-9)for(const offset of offsets){
-          const x=p.x-dy/length*radius*offset,y=p.y+dx/length*radius*offset,bx=x-group.cx,by=y-group.cy;
-          if(sampleMask(baseMask,(bx*bc+by*bs)*baseScale+bpx,(-bx*bs+by*bc)*baseScale+bpy)<128)continue;
-          const gx=x-item.x,gy=y-item.y;
-          if(sampleMask(mask,(gx*c+gy*s)*scale+gpx,(-gx*s+gy*c)*scale+gpy)>=128){contact={x,y,at:p.at};break;}
+      function pass(radius){
+        const offsets=[0,-.25,.25,-.5,.5,-.75,.75,-1,1];let lo=0,hi=0,run=null;
+        const valid=()=>run&&run.count>=4&&run.end-run.at>=minSpan;
+        for(let k=0;k<points.length;k++){
+          const p=points[k];if(p.at>=before)break;
+          while(lo<k&&points[lo].at<p.at-radius)lo++;
+          hi=Math.max(hi,k);while(hi<points.length-1&&points[hi].at<p.at+radius)hi++;
+          const dx=points[hi].x-points[lo].x,dy=points[hi].y-points[lo].y,length=Math.hypot(dx,dy);let contact=null;
+          if(length>1e-9)for(const offset of offsets){
+            const x=p.x-dy/length*radius*offset,y=p.y+dx/length*radius*offset,bx=x-group.cx,by=y-group.cy;
+            if(sampleMask(baseMask,(bx*bc+by*bs)*baseScale+bpx,(-bx*bs+by*bc)*baseScale+bpy)<128)continue;
+            const gx=x-item.x,gy=y-item.y;
+            if(sampleMask(mask,(gx*c+gy*s)*scale+gpx,(-gx*s+gy*c)*scale+gpy)>=128){contact={x,y,at:p.at};break;}
+          }
+          if(contact){if(!run)run={...contact,end:p.at,count:1,method:'stroke-width'};else{run.end=p.at;run.count++;}}
+          else if(run){if(valid())return run;run=null;}
         }
-        if(contact){if(!run)run={...contact,end:p.at,count:1,method:'stroke-width'};else{run.end=p.at;run.count++;}}
-        else if(run){if(valid())return run;run=null;}
+        return valid()?run:null;
       }
-      return valid()?run:null;
+      return pass(size*.006)??pass(size*.008);
     }
     function analyze(group,review=false){
       const signature=JSON.stringify([group.cx,group.cy,group.baseSize,group.baseRotation,group.items,review]),old=cache.get(group);

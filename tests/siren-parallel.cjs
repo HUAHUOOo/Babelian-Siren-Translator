@@ -21,16 +21,16 @@ const Scan=scope.module.exports;
 
 // Deterministic out-of-order delays per slot (slot 3 finishes first, slot 0 fourth).
 const delays=[28,12,34,4,40,18];
-const engineSource=`({create:templates=>({
+const engineSource=`({create:templates=>{self.stats.creates=(self.stats.creates||0)+1;return {
   binarize:image=>({width:image.width,height:image.height,ink:new Float32Array(image.width*image.height)}),
   detectGroups:bitmap=>{self.stats.detect++;return [0,1,2,3,4,5].map(i=>({cx:i*10+3,cy:3,size:5,rotation:0,bbox:{x:i*10,y:0,width:10,height:8}}));},
   fitGroup:(bitmap,hint)=>{
     self.stats.fit++;
     const slot=hint?Math.round((hint.cx+hint.bbox.x-3)/10):0;
-    return {base:{cx:hint?.cx??3,cy:3,size:5,rotation:0},items:[{letter:String.fromCharCode(65+slot),x:4,y:4,size:2,rotation:0,score:.92,candidates:[{letter:String.fromCharCode(65+slot),x:4,y:4,size:2,rotation:0,score:.92}]}]};
+    return {templateByte:templates.base.data[1],base:{cx:hint?.cx??3,cy:3,size:5,rotation:0},items:[{letter:String.fromCharCode(65+slot),x:4,y:4,size:2,rotation:0,score:.92,candidates:[{letter:String.fromCharCode(65+slot),x:4,y:4,size:2,rotation:0,score:.92}]}]};
   },
   deepRegion:()=>({candidates:[]})
-})})`;
+}}})`;
 
 function makeWorkerClass(stats,{failAfter=Infinity}={}){
   return class ParallelWorkerDouble{
@@ -117,6 +117,46 @@ ${code}`;
   assert.equal(sFallback.spawned,1);assert.equal(sFallback.alive,0);
   assert.deepEqual(json(fbOut),json(seqOut),'Worker 0 finishes queued tasks if extra spawns fail');
 
+  const warmStats={spawned:0,alive:0,detect:0,fit:0};
+  const warm=Scan.create({engineSource,WorkerClass:makeWorkerClass(warmStats),reuseWorkers:true,maxWorkers:4});
+  const qWarm=input();qWarm.templates.base.data=new Uint8Array(512).fill(1);
+  const previews=[];
+  assert.deepEqual(json(await warm.run(qWarm,{onGroup:e=>previews.push(e)})),json(seqOut));
+  assert.deepEqual(json(previews),json(seqEvents));assert.equal(warmStats.alive,4);
+  const cached=[];
+  await warm.run(qWarm,{onGroup:e=>cached.push(e.cached)});assert.deepEqual(cached,Array(6).fill(true));
+  for(const operation of ['detect','fit','deep']){
+    const p=structuredClone(qWarm);p.image.data[0]--;p.operation=operation;
+    assert.deepEqual(json(await warm.run(p)),json(await seqScan.run(p)));
+    assert.equal(warmStats.spawned,4);assert.equal(warmStats.creates,4,'Exact template copies reuse each engine');
+  }
+  qWarm.templates.base.data[1]++; // Off the eight-byte bucket stride.
+  const changed=await warm.run(qWarm);
+  assert.deepEqual(json(changed),json(await seqScan.run(qWarm)));assert(changed.every(g=>g.templateByte===2));
+  assert.equal(warmStats.creates,8);assert.equal(warmStats.spawned,4);
+  qWarm.image.data[2]--;
+  await assert.rejects(warm.run(qWarm,{onGroup:e=>{if(e.index===1)warm.cancel();}}),/已取消/);
+  assert.equal(warmStats.alive,0);
+  const resumedWarm=[],beforeResume=warmStats.detect;
+  assert.deepEqual(json(await warm.run(qWarm,{onGroup:e=>resumedWarm.push(e)})),json(changed));
+  assert.equal(warmStats.detect,beforeResume);assert(resumedWarm[0].cached);
+  assert.deepEqual(resumedWarm.map(e=>e.index),[1,2,3,4,5,6]);
+  warm.dispose();warm.dispose();assert.equal(warmStats.alive,0);
+  qWarm.image.data[3]--;
+  await warm.run(qWarm);
+  await assert.rejects(warm.run({...qWarm,limit:2}),/过多/);assert.equal(warmStats.alive,0,'Worker errors drain idle helpers too');
+  await warm.run({...qWarm,operation:'fit'});warm.cancel();assert.equal(warmStats.alive,0);
+  for(const failAfter of [1,2]){
+    const stats={spawned:0,alive:0,detect:0,fit:0};
+    const limited=Scan.create({engineSource,WorkerClass:makeWorkerClass(stats,{failAfter}),reuseWorkers:true,maxWorkers:4,cacheBytes:0});
+    for(let run=0;run<2;run++){
+      const events=[];
+      assert.deepEqual(json(await limited.run(input(),{onGroup:e=>events.push(e)})),json(seqOut));
+      assert.deepEqual(json(events),json(seqEvents));assert.equal(stats.alive,failAfter);assert.equal(stats.spawned,failAfter);
+    }
+    limited.dispose();assert.equal(stats.alive,0);
+  }
+
   // 5. Real multi-thread SirenRecognition equivalence on a synthetic 2-group image.
   const g1=C.fromText('AB').groups[0],g2=C.fromText('CD').groups[0];
   assert(F.geometry.arrange(g1));assert(F.geometry.arrange(g2));
@@ -138,5 +178,14 @@ ${code}`;
   const ms2=Date.now()-t2;
   assert.equal(real1.length,2);
   assert.deepEqual(json(real2),json(real1),'Real multi-thread SirenRecognition output must match single-thread output bit-for-bit');
-  console.log(`PASS parallel SirenScan: 4-worker work-stealing, strict ordered previews, cancel/resume, spawn-failure fallback, and real multi-thread equivalence (1-worker ${ms1}ms vs 2-worker ${ms2}ms).`);
+  let warmThreads=0;
+  class CountedThread extends RealThreadWorker{constructor(url){super(url);warmThreads++;}}
+  const realWarm=Scan.create({engineSource:E.workerSource(),WorkerClass:CountedThread,maxWorkers:2,cacheBytes:0,reuseWorkers:true});
+  try{
+    for(let run=0;run<2;run++){
+      assert.deepEqual(await realWarm.run(realPayload),real2);
+      assert.equal(warmThreads,2,'Both OS workers serve the next uncached scan');
+    }
+  }finally{realWarm.dispose();}
+  console.log(`PASS parallel SirenScan: ordered previews, cancellation/resume, spawn-failure cleanup, exact template invalidation and warm/fresh OS worker equivalence (fresh 1-worker ${ms1}ms vs 2-worker ${ms2}ms).`);
 })().catch(e=>{console.error(e);process.exitCode=1;});

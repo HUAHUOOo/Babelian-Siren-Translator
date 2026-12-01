@@ -188,6 +188,43 @@
   const cached=(indices,limit,cache)=>{if(!cache.has(limit))cache.set(limit,pointsFrom(indices,limit));return cache.get(limit);};
   out.points=limit=>cached(all,limit,pointCache);
   out.negativePoints=limit=>cached(negative,limit,negativeCache);
+  // Visit the same samples across scanlines before each bound checkpoint.
+  function probeStride(n){
+   const gcd=(a,b)=>b?gcd(b,a%b):a;
+   const target=Math.max(1,Math.round(n*.61803398875));
+   for(let d=0;;d++){
+    if(target-d>=1&&gcd(target-d,n)===1)return target-d;
+    if(gcd(target+d,n)===1)return target+d;
+   }
+  }
+  function probes(points){
+   const cache=new Map();
+   return limit=>{
+    if(cache.has(limit))return cache.get(limit);
+    const source=points(limit),n=source.length/2,out=new Float32Array(source.length);
+    const stride=probeStride(n);
+    for(let i=0,j=0;i<n;i++,j=(j+stride)%n){out[2*i]=source[2*j];out[2*i+1]=source[2*j+1];}
+    cache.set(limit,out);return out;
+   };
+  }
+  out.probePoints=probes(out.points);
+  out.probeNegativePoints=probes(out.negativePoints);
+  function probeData(points){
+   const cache=new Map();
+   return limit=>{
+    if(!cache.has(limit)){
+     const pts=points(limit),count=pts.length/2,px=new Float32Array(count),py=new Float32Array(count);
+     let maxR=0;
+     for(let i=0;i<count;i++){
+      px[i]=pts[i*2];py[i]=pts[i*2+1];maxR=Math.max(maxR,Math.hypot(px[i],py[i]));
+     }
+     cache.set(limit,{pts,px,py,count,maxR});
+    }
+    return cache.get(limit);
+   };
+  }
+  out.probeData=probeData(out.probePoints);
+  out.probeNegativeData=probeData(out.probeNegativePoints);
   // Bound only private, immutable alpha snapshots. Borrowed mutable alpha
   // keeps the original rectangle so an external pixel edit cannot stale a box.
   if(alpha!==providedAlpha){
@@ -212,8 +249,8 @@
   for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){const dx=x-fit.cx,dy=y-fit.cy;ink[y*w+x]=sample(template,(dx*c+dy*s)*scale+template.width*template.pivotX,(-dx*s+dy*c)*scale+template.height*template.pivotY);}
   return {width:w,height:h,ink};
  }
- function support(bitmap,pts,fit,baseMask=null,negativePts=null,minimum=null){
-  const c=Math.cos(rad(fit.rotation))*fit.size,s=Math.sin(rad(fit.rotation))*fit.size,w=bitmap.width,h=bitmap.height,a=bitmap.ink,b=baseMask?.ink;
+ function support(bitmap,pts,fit,baseMask=null,negativePts=null,minimum=null,c=Math.cos(rad(fit.rotation))*fit.size,s=Math.sin(rad(fit.rotation))*fit.size){
+  const w=bitmap.width,h=bitmap.height,a=bitmap.ink,b=baseMask?.ink;
   const count=pts.length/2;let sum=0,unique=0,un=0,visible=0;
   for(let i=0;i<pts.length;i+=2){
    const x=Math.round(fit.cx+pts[i]*c-pts[i+1]*s),y=Math.round(fit.cy+pts[i]*s+pts[i+1]*c);
@@ -272,27 +309,173 @@
   if(hit>=0){if(list[hit].score>=entry.score)return;list.splice(hit,1);}
   list.push(entry);list.sort((a,b)=>b.score-a.score);if(list.length>limit)list.length=limit;
  }
+ function probeFits(probe,cx,cy,size,w,h){
+  const margin=probe.maxR*size+1;
+  return Number.isFinite(margin)&&cx>=margin&&cx<=w-1-margin&&cy>=margin&&cy<=h-1-margin;
+ }
+ // Only the coarse entry points enable visibility and independent-ink gates.
+ // The inner loops share no mask-type or per-point checkpoint branches.
+ function fastLetterSeed(bitmap,probe,cx,cy,c,s,uFlag,minimum,size=Math.hypot(c,s)){
+  return supportLetterBound(bitmap,probe,cx,cy,c,s,size,uFlag,minimum,true);
+ }
+ function supportLetterBound(bitmap,probe,cx,cy,c,s,size,uFlag,minimum,seed=false){
+  const {width:w,height:h,ink}=bitmap,{px,py,count}=probe,cutoff=minimum-1e-12;
+  const inside=probeFits(probe,cx,cy,size,w,h),maxOob=seed?count-Math.ceil(count*.95-1e-12):Infinity;
+  let sum=0,unique=0,un=0,oob=0;
+  for(let start=0;start<count;start+=8){
+   const end=Math.min(start+8,count);
+   if(inside){
+    for(let i=start;i<end;i++){
+     const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+     const j=y*w+x,v=ink[j],f=uFlag[j];sum+=v;unique+=v*f;un+=f;
+    }
+   }else{
+    for(let i=start;i<end;i++){
+     const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+     if(x<0||x>=w||y<0||y>=h){if(++oob>maxOob)return null;continue;}
+     const j=y*w+x,v=ink[j],f=uFlag[j];sum+=v;unique+=v*f;un+=f;
+    }
+   }
+   const remaining=count-end,maxUnique=un+remaining;
+   if(seed&&maxUnique/count<.35-1e-12)return null;
+   if(!seed||end>=16){
+    const fullMax=(sum+remaining)/count,uniqueMax=maxUnique?(unique+remaining)/maxUnique:0;
+    if((fullMax*.25+uniqueMax*.75)*Math.min(1,maxUnique/count/.40)<cutoff)return null;
+   }
+  }
+  const full=sum/count,uniqueFraction=un/count,uniqueScore=un?unique/un:0,visible=(count-oob)/count;
+  const score=(full*.25+uniqueScore*.75)*Math.min(1,uniqueFraction/.40);
+  if(seed&&!(score>minimum&&uniqueFraction>.35&&visible>.95))return null;
+  return {score,support:full,uniqueSupport:uniqueScore,uniqueFraction,visible,negativeInk:0};
+ }
+ function fastBaseSeed(bitmap,probe,negProbe,cx,cy,c,s,size,minimum){
+  return supportBaseBound(bitmap,probe,negProbe,cx,cy,c,s,size,minimum,true);
+ }
+ function supportBaseBound(bitmap,probe,negProbe,cx,cy,c,s,size,minimum,seed=false){
+  const {width:w,height:h,ink}=bitmap,{px,py,count}=probe,cutoff=minimum-1e-12;
+  const inside=probeFits(probe,cx,cy,size,w,h),maxOob=seed?count-Math.ceil(count*.92-1e-12):Infinity;
+  let sum=0,oob=0;
+  for(let start=0;start<count;start+=8){
+   const end=Math.min(start+8,count);
+   if(inside){
+    for(let i=start;i<end;i++){
+     const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+     sum+=ink[y*w+x];
+    }
+   }else{
+    for(let i=start;i<end;i++){
+     const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+     if(x<0||x>=w||y<0||y>=h){if(++oob>maxOob)return null;continue;}
+     sum+=ink[y*w+x];
+    }
+   }
+   if((sum+(count-end))/count<cutoff)return null;
+  }
+  const visibleCount=count-oob,visible=visibleCount/count,full=sum/count;
+  if(seed&&!(visible>.92&&full>minimum))return null;
+  let score=full,negativeInk=0;
+  if(negProbe?.count&&full>.5){
+   const {px,py,count}=negProbe,inside=probeFits(negProbe,cx,cy,size,w,h);
+   for(let start=0;start<count;start+=8){
+    const end=Math.min(start+8,count);
+    if(inside){
+     for(let i=start;i<end;i++){
+      const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+      negativeInk+=ink[y*w+x];
+     }
+    }else{
+     for(let i=start;i<end;i++){
+      const x=Math.round(cx+px[i]*c-py[i]*s),y=Math.round(cy+px[i]*s+py[i]*c);
+      if(x>=0&&x<w&&y>=0&&y<h)negativeInk+=ink[y*w+x];
+     }
+    }
+    if(full-Math.max(0,negativeInk/count-.38)*.85<cutoff)return null;
+   }
+   negativeInk/=count;score-=Math.max(0,negativeInk-.38)*.85;
+  }
+  if(seed&&!(score>minimum))return null;
+  return {score,support:full,uniqueSupport:visibleCount?sum/visibleCount:0,uniqueFraction:visible,visible,negativeInk};
+ }
+ function rasterBenefit(template,p,bitmap,other,indices=null,values=null){
+  const {width:tw,height:th,ink}=template,{width:w,ink:observed}=bitmap;
+  const c=Math.cos(rad(p.rotation)),s=Math.sin(rad(p.rotation)),scale=tw/p.size;
+  const {x0,x1,y0,y1}=rasterBounds(template,p,bitmap,c,s,scale);
+  const px=tw*template.pivotX,py=th*template.pivotY;
+  let benefit=0;
+  for(let y=y0;y<=y1;y++){
+   const dy=y-p.cy,dys=dy*s,dyc=dy*c,row=y*w;
+   for(let x=x0;x<=x1;x++){
+    const dx=x-p.cx,tx=(dx*c+dys)*scale+px,ty=(-dx*s+dyc)*scale+py;
+    if(tx<0||ty<0||tx>tw-1||ty>th-1)continue;
+    const ix=tx|0,iy=ty|0,fx=tx-ix,fy=ty-iy,j=iy*tw+ix,xx=ix<tw-1?1:0,yy=iy<th-1?tw:0;
+    const v=ink[j]*(1-fx)*(1-fy)+ink[j+xx]*fx*(1-fy)+ink[j+yy]*(1-fx)*fy+ink[j+xx+yy]*fx*fy;
+    if(v<=.005)continue;
+    const at=row+x,before=other[at];
+    // Preserve covered pixels in the returned mask for subsequent slots.
+    if(indices){indices.push(at);values.push(v);}
+    if(v<=before)continue;
+    const target=observed[at];benefit+=(target-before)**2-(target-Math.max(before,v))**2;
+   }
+  }
+  return benefit;
+ }
  function create(assets){
   const baseTemplate=asset(assets.base,true),letters=Object.fromEntries(Object.entries(assets.letters).map(([k,v])=>[k,asset(v)]));
   const measureLocator=createLocatorOuter(assets.base,assets.path),bandMargin=assets.base.width*.025+1e-7;
   const containsLocator=(pose,locator)=>{const m=measureLocator(pose,locator);return !!m&&m.r<=m.outer+bandMargin;};
   const progress=(options,stage,value)=>options?.onProgress?.({stage,progress:value});
+  const bounded=new WeakMap();
+  function boundedInk(bitmap){
+   if(!bounded.has(bitmap))bounded.set(bitmap,bitmap.ink.every(v=>Number.isFinite(v)&&v>=0&&v<=1));
+   return bounded.get(bitmap);
+  }
+  // All production callers pass freshly rendered, read-only dilated masks.
+  const flagsByMask=new WeakMap();
+  function uniqueFlags(mask){
+   if(!flagsByMask.has(mask))flagsByMask.set(mask,Uint8Array.from(mask.ink,v=>v<.25?1:0));
+   return flagsByMask.get(mask);
+  }
   function refine(bitmap,template,initial,baseMask,options={}){
-   const pts=template.points(options.samples||240),bearing=options.bearingBase,negativePts=options.background?template.negativePoints(96):null;
-   const evaluate=f=>{
-    if(bearing){f.rotation=normalize(Math.atan2(f.cy-bearing.cy,f.cx-bearing.cx)*180/Math.PI-90+(f.delta??0));}
-    if(options.containsCenter&&!options.containsCenter(f))return {...f,score:-Infinity,support:0,uniqueSupport:0,uniqueFraction:0,visible:0,negativeInk:0};
-    return {...f,...support(bitmap,pts,f,baseMask,negativePts)};
-   };
-   let best=evaluate({...initial});
-   for(const step of options.steps||[4,2,1,.5]){
+   const probe=template.probeData(options.samples||240),negProbe=options.background?template.probeNegativeData(96):null;
+   const bearing=options.bearingBase,prune=options.coarsePruning!==false&&boundedInk(bitmap)&&!(baseMask&&negProbe);
+   const flags=prune&&baseMask?uniqueFlags(baseMask):null,steps=options.steps||[4,2,1,.5];
+   let best={...initial};
+   if(bearing)best.rotation=normalize(Math.atan2(best.cy-bearing.cy,best.cx-bearing.cx)*180/Math.PI-90+(best.delta??0));
+   const measured=options.containsCenter&&!options.containsCenter(best)
+    ?{score:-Infinity,support:0,uniqueSupport:0,uniqueFraction:0,visible:0,negativeInk:0}
+    :support(bitmap,probe.pts,best,baseMask,negProbe?.pts);
+   Object.assign(best,measured);
+   for(let si=0;si<steps.length;si++){
+    const step=steps[si],offsets=[-step,0,step],baseDelta=best.delta??0;
+    const floor=si===steps.length-1?(options.lastStepFloor??-Infinity):-Infinity;
     let next=best;
-    for(const dx of [-step,0,step])for(const dy of [-step,0,step])for(const ds of [-step,0,step])for(const da of [-step,0,step]){
-     if(!dx&&!dy&&!ds&&!da)continue;
-     const f={...best,cx:best.cx+dx,cy:best.cy+dy,size:best.size+ds};if(f.size<12)continue;
-     if(bearing)f.delta=clamp((best.delta??0)+da,-30,30);else f.rotation=normalize(best.rotation+da);
-     if(options.minSize&&f.size<options.minSize||options.maxSize&&f.size>options.maxSize)continue;
-     const cand=evaluate(f);if(cand.score>next.score)next=cand;
+    for(const dx of offsets)for(const dy of offsets){
+     const cx=best.cx+dx,cy=best.cy+dy;
+     if(options.containsCenter&&!options.containsCenter({cx,cy}))continue;
+     const angle=bearing?Math.atan2(cy-bearing.cy,cx-bearing.cx)*180/Math.PI-90:0;
+     // On a tie keep the old ds-then-da order, including a clamped -step
+     // which now shares the zero-angle evaluation. Earlier centres win ties.
+     let nextOrder=-1;
+     for(let ai=0;ai<3;ai++){
+      const da=offsets[ai],delta=bearing?clamp(baseDelta+da,-30,30):0;
+      if(bearing&&da!==0&&delta===baseDelta)continue;
+      const angleOrder=bearing&&da===0&&baseDelta===-30?0:ai;
+      const rotation=normalize(bearing?angle+delta:best.rotation+da);
+      const cos=Math.cos(rad(rotation)),sin=Math.sin(rad(rotation));
+      for(let di=0;di<3;di++){
+       const ds=offsets[di],size=best.size+ds;
+       if(!dx&&!dy&&!ds&&!da||size<12||options.minSize&&size<options.minSize||options.maxSize&&size>options.maxSize)continue;
+       const minimum=Math.max(next.score,floor),order=di*3+angleOrder;
+       let res;
+       if(!prune)res=support(bitmap,probe.pts,{cx,cy,size,rotation},baseMask,negProbe?.pts,null,cos*size,sin*size);
+       else if(flags)res=supportLetterBound(bitmap,probe,cx,cy,cos*size,sin*size,size,flags,minimum);
+       else res=supportBaseBound(bitmap,probe,negProbe,cx,cy,cos*size,sin*size,size,minimum);
+       if(res&&(res.score>next.score||res.score===next.score&&order<nextOrder)){
+        next={...best,cx,cy,size,rotation,...res};if(bearing)next.delta=delta;
+        nextOrder=order;
+       }
+      }
+     }
     }
     best=next;
    }return best;
@@ -332,38 +515,49 @@
      if(found.length)return found.sort((a,b)=>Math.abs(a.cy-b.cy)<Math.min(a.size,b.size)*.5?a.cx-b.cx:a.cy-b.cy);
     }
    }
-   const coarse=scaled(bitmap,options.coarseSide||192),target=dilate(coarse,1),pts=baseTemplate.points(96),negativePts=baseTemplate.negativePoints(64),b=inkBounds(coarse);
+   const coarse=scaled(bitmap,options.coarseSide||192),target=dilate(coarse,1),probe=baseTemplate.probeData(96),negProbe=baseTemplate.probeNegativeData(64),b=inkBounds(coarse);
    const maxDim=Math.max(b.width,b.height),sizes=[];
    for(let sz=Math.max(22,Math.min(b.width,b.height)*.22);sz<=maxDim*1.35;sz*=1.10)sizes.push(sz);
    // A five-pixel centre grid can step over an entire valid pose in a small,
    // densely overlaid base. Keep the same bounded candidate budget and final
    // pixel thresholds, but sample centres closely enough to preserve those poses.
-   const best=[],step=3,fastSeeds=options.coarsePruning!==false&&!target.ink.some(v=>!Number.isFinite(v)||v<0||v>1);
+   const best=[],step=3,fastSeeds=options.coarsePruning!==false&&boundedInk(target);
    for(let si=0;si<sizes.length;si++){
     const size=sizes[si];
     for(let rotation=-180;rotation<180;rotation+=15){
      const c=Math.cos(rad(rotation))*size,s=Math.sin(rad(rotation))*size;
      for(let cy=b.y;cy<=b.y+b.height;cy+=step)for(let cx=b.x;cx<=b.x+b.width;cx+=step){
       const floor=best.length>=64?Math.max(.52,best.at(-1).score):.52;
-      const m=fastSeeds?baseSeedSupport(target,pts,negativePts,cx,cy,c,s,floor):support(target,pts,{cx,cy,size,rotation},null,negativePts);
+      const m=fastSeeds?fastBaseSeed(target,probe,negProbe,cx,cy,c,s,size,floor):support(target,probe.pts,{cx,cy,size,rotation},null,negProbe.pts);
       if(m&&m.score>.52&&m.visible>.92)insertTop(best,{cx,cy,size,rotation,...m},64,10,15);
      }
     }
     progress(options,'base-coarse',(si+1)/sizes.length);
    }
    const medium=scaled(bitmap,384),near=dilate(medium,1),factor=medium.scale/coarse.scale,refined=[];
+   const exactByFirst=new Map(),bestByAnchor=new Map(),baseFloor=(options.baseThreshold??.81)-1e-9;
+   const poseKey=p=>[p.cx,p.cy,p.size,p.rotation].join("|");
    for(let i=0;i<best.length;i++){
     const p=best[i],initial={cx:p.cx*factor,cy:p.cy*factor,size:p.size*factor,rotation:p.rotation};
-    const first=refine(near,baseTemplate,initial,null,{samples:200,steps:[6,4,2,1],background:true});
-    let exact=refine(medium,baseTemplate,first,null,{samples:480,steps:[2,1,.5],background:true});
+    const first=refine(near,baseTemplate,initial,null,{samples:200,steps:[6,4,2,1],background:true,coarsePruning:options.coarsePruning});
+    const firstKey=poseKey(first);
+    let exact=exactByFirst.get(firstKey);
+    if(!exact){
+     exact=refine(medium,baseTemplate,first,null,{samples:480,steps:[2,1,.5],background:true,lastStepFloor:baseFloor,coarsePruning:options.coarsePruning});
+     exactByFirst.set(firstKey,exact);
+    }
     if(exact.score>=(options.baseThreshold??.81)&&exact.visible>.97){
      // A coarse angular shoulder can survive local descent in crowded ink.
      // Restart either side of the same supported pose; replace it only with a
      // stronger fully visible pixel fit. This never relaxes the admission floor.
-     const anchor=exact;
-     for(const delta of [-12,12]){
-      const alternate=refine(medium,baseTemplate,{...anchor,rotation:normalize(anchor.rotation+delta)},null,{samples:480,steps:[6,3,1,.5],background:true});
-      if(alternate.visible>.97&&alternate.score>exact.score)exact=alternate;
+     const anchor=exact,anchorKey=poseKey(anchor);
+     if(bestByAnchor.has(anchorKey))exact=bestByAnchor.get(anchorKey);
+     else{
+      for(const delta of [-12,12]){
+       const alternate=refine(medium,baseTemplate,{...anchor,rotation:normalize(anchor.rotation+delta)},null,{samples:480,steps:[6,3,1,.5],background:true,lastStepFloor:exact.score,coarsePruning:options.coarsePruning});
+       if(alternate.visible>.97&&alternate.score>exact.score)exact=alternate;
+      }
+      bestByAnchor.set(anchorKey,exact);
      }
     }
     if(exact.score>=(options.baseThreshold??.81)&&exact.visible>.97){
@@ -396,32 +590,50 @@
    // Denser starts retain the same per-letter proposal and refinement budgets.
    for(let cy=y0;cy<=y1;cy+=2)for(let cx=x0;cx<=x1;cx+=2){const m=measureLocator(baseSmall,{x:cx,y:cy});if(m&&m.r<=m.outer+bandMargin)locations.push({cx,cy,edge:m.r>m.outer+1e-7});}
    // Opt-out supports exact regression comparisons. Unbounded custom inputs
-   // keep full evaluation; only this letter stage uses the early-out bound.
+   // keep full evaluation.
    const coarseGate=options.coarsePruning===false||target.ink.some(v=>!Number.isFinite(v)||v<0||v>1)?null:.69;
+   const flags=coarseGate===null?null:uniqueFlags(baseSmallMask);
    const sizes=[.94,1,1.06].map(ratio=>defaultSize*ratio);
    for(const p of locations){const bearing=Math.atan2(p.cy-baseSmall.cy,p.cx-baseSmall.cx)*180/Math.PI-90;p.angles=[-25,-10,0,10,25].map(delta=>{const rotation=normalize(bearing+delta);return {delta,rotation,c:Math.cos(rad(rotation)),s:Math.sin(rad(rotation))};});}
    for(let li=0;li<letterNames.length;li++){
-    const letter=letterNames[li],pts=letters[letter].points(64),top=[],edgeTop=[];
+    const letter=letterNames[li],probe=letters[letter].probeData(64),top=[],edgeTop=[];
     for(const {cx,cy,edge,angles} of locations){
      for(const size of sizes)for(const angle of angles){
       const list=edge?edgeTop:top,floor=list.length>=8?Math.max(.69,list.at(-1).score):.69;
-      const m=coarseGate===null?support(target,pts,{cx,cy,size,rotation:angle.rotation,delta:angle.delta},baseSmallMask):seedSupport(target,pts,cx,cy,size,baseSmallMask,angle,floor);
+      const m=coarseGate===null?support(target,probe.pts,{cx,cy,size,rotation:angle.rotation,delta:angle.delta},baseSmallMask):fastLetterSeed(target,probe,cx,cy,angle.c*size,angle.s*size,flags,floor,size);
       if(m&&m.score>.69&&m.uniqueFraction>.35&&m.visible>.95)insertTop(list,{cx,cy,size,rotation:angle.rotation,delta:angle.delta,...m,letter},8,defaultSize*.30);
      }
     }
     proposals.push(...top,...edgeTop);progress(options,'letters-coarse',(li+1)/letterNames.length);
    }
    const factor=image.scale/coarse.scale,near=dilate(image,1),refined=[];
+   const settings={bearingBase:baseFine,minSize:baseFine.size*.33,maxSize:baseFine.size*.44,coarsePruning:options.coarsePruning};
+   const proposalSettings={...settings,samples:180,steps:[4,2,1]},rivalSettings={...settings,samples:150,steps:[4,2]};
+   const fineSettings={...settings,samples:420,steps:[2,1,.5]},fineByLetter=new Map();
+   const pruneFine=options.coarsePruning!==false&&boundedInk(image);
+   function finePose(letter,first,lastStepFloor){
+    if(!fineByLetter.has(letter))fineByLetter.set(letter,{fineExact:new Map(),fineBelow:new Map()});
+    const {fineExact,fineBelow}=fineByLetter.get(letter),key=[first.cx,first.cy,first.size,first.delta].join('|');
+    if(fineExact.has(key))return fineExact.get(key);
+    if(lastStepFloor!==-Infinity&&lastStepFloor>=fineBelow.get(key))return null;
+    const res=refine(image,letters[letter],first,baseFineMask,{...fineSettings,lastStepFloor});
+    if(lastStepFloor===-Infinity||res.score>lastStepFloor)fineExact.set(key,res);
+    else fineBelow.set(key,Math.max(fineBelow.get(key)??-Infinity,lastStepFloor));
+    return res;
+   }
    for(let i=0;i<proposals.length;i++){
     const p=proposals[i],template=letters[p.letter],initial={...p,cx:p.cx*factor,cy:p.cy*factor,size:p.size*factor};
-    const settings={samples:180,steps:[4,2,1],bearingBase:baseFine,minSize:baseFine.size*.33,maxSize:baseFine.size*.44};
-    let final=null;
-    // A coarse score can put the same spiral on the wrong angular shoulder.
-    // Independent angle restarts avoid freezing that winner during refinement.
-    for(const delta of [-25,-10,0,10,25]){
-     const first=refine(near,template,{...initial,delta},baseFineMask,settings);
-     const next=refine(image,template,first,baseFineMask,{...settings,samples:420,steps:[2,1,.5]});
-     if(containsLocator(baseFine,{x:next.cx,y:next.cy})&&(!final||next.score>final.score))final=next;
+    let final=null,finalIdx=Infinity;
+    const restarts=[-25,-10,0,10,25].map((delta,idx)=>({idx,first:refine(near,template,{...initial,delta},baseFineMask,proposalSettings)}));
+    if(pruneFine)restarts.sort((a,b)=>b.first.score-a.first.score||a.idx-b.idx);
+    for(const {first,idx} of restarts){
+     const floor=pruneFine?Math.max(.72,final?.score??.72):-Infinity;
+     let next=finePose(p.letter,first,floor);
+     // A cached ceiling can include equality. An earlier restart may win
+     // that tie, so require an exact result at the incumbent score.
+     if(!next&&idx<finalIdx&&final)next=finePose(p.letter,first,floor-1e-12);
+     if(next&&(!pruneFine||next.score>.72)&&(final===null||next.score>final.score||next.score===final.score&&idx<finalIdx)
+       &&containsLocator(baseFine,{x:next.cx,y:next.cy})){final=next;finalIdx=idx;}
     }
     if(final&&final.score>.72&&final.uniqueFraction>.35)refined.push({...final,letter:p.letter});
     progress(options,'letters-refine',(i+1)/Math.max(1,proposals.length));
@@ -435,7 +647,7 @@
     // This is a proposal floor only; it never lowers the confirmation floor.
     const confirmationFloor=options.letterThreshold??.86;
     if(p.score<Math.min(confirmationFloor,.78)||p.visible<.97)continue;
-    const points=letters[p.letter].points(420),novel=support(image,points,p,{width:image.width,height:image.height,ink:explained});
+    const points=letters[p.letter].probePoints(420),novel=support(image,points,p,{width:image.width,height:image.height,ink:explained});
     if(novel.uniqueFraction<.24||novel.uniqueSupport<.70)continue;
     const weakProposal=p.score<confirmationFloor||novel.uniqueSupport<.78;
     const alternatives=refined.filter(v=>Math.hypot(v.cx-p.cx,v.cy-p.cy)<p.size*.35),distinct=[],rivals=[];
@@ -443,8 +655,8 @@
     // classes pruned by the global coarse search; a missing runner-up is not confidence.
     for(const letter of letterNames){
      let alternate=alternatives.filter(v=>v.letter===letter).sort((a,b)=>b.score-a.score)[0]||null;
-     const first=refine(near,letters[letter],{...p,letter},baseFineMask,{samples:150,steps:[4,2],bearingBase:baseFine,minSize:baseFine.size*.33,maxSize:baseFine.size*.44});
-     const next=refine(image,letters[letter],first,baseFineMask,{samples:420,steps:[2,1,.5],bearingBase:baseFine,minSize:baseFine.size*.33,maxSize:baseFine.size*.44});
+     const first=refine(near,letters[letter],{...p,letter},baseFineMask,rivalSettings);
+     const next=finePose(letter,first,-Infinity);
      // A stronger excluded rival is still evidence of ambiguity. Removing its
      // locator must not turn a near-boundary wrong letter into a confident one.
      rivals.push({...next,letter,score:Math.max(alternate?.score??0,next.score),outside:!containsLocator(baseFine,{x:next.cx,y:next.cy})});
@@ -483,9 +695,12 @@
     return {...c,indices:Uint32Array.from(indices),values:Float32Array.from(values)};
    }));
    const selected=pool.map(cs=>cs[0]);
-   function rank(slot){
+   function otherInk(slot){
     const other=bm.slice();
     selected.forEach((p,i)=>{if(i!==slot)for(let k=0;k<p.indices.length;k++){const j=p.indices[k];other[j]=Math.max(other[j],p.values[k]);}});
+    return other;
+   }
+   function rank(slot,other=otherInk(slot)){
     return pool[slot].map(p=>{let benefit=0;
      for(let k=0;k<p.indices.length;k++){const j=p.indices[k],before=other[j],after=Math.max(before,p.values[k]),target=bitmap.ink[j];benefit+=(target-before)**2-(target-after)**2;}
      return {...p,benefit};
@@ -494,36 +709,13 @@
    for(let pass=0;pass<3;pass++)for(let i=0;i<selected.length;i++)selected[i]=rank(i).find(p=>!p.outside)||emptyPose;
 
    // Bounded pixel-objective coordinate descent; labels/centres are never supplied.
-   function renderedBenefit(p,other){
-    const template=p.letter?letters[p.letter]:baseTemplate,w=bitmap.width;
-    const c=Math.cos(rad(p.rotation)),s=Math.sin(rad(p.rotation)),scale=template.width/p.size;
-    let benefit=0;
-    const {x0,x1,y0,y1}=rasterBounds(template,p,bitmap,c,s,scale);
-    const px=template.width*template.pivotX,py=template.height*template.pivotY;
-    for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
-     const dx=x-p.cx,dy=y-p.cy,v=sample(template,(dx*c+dy*s)*scale+px,(-dx*s+dy*c)*scale+py);
-     if(v<=.005)continue;const j=y*w+x,before=other[j],after=Math.max(before,v),target=bitmap.ink[j];
-     benefit+=(target-before)**2-(target-after)**2;
-    }
-    return benefit;
-   }
+   const renderedBenefit=(p,other)=>rasterBenefit(p.letter?letters[p.letter]:baseTemplate,p,bitmap,other);
    function rendered(p,other){
-    const template=p.letter?letters[p.letter]:baseTemplate,indices=[],values=[],w=bitmap.width;
-    const c=Math.cos(rad(p.rotation)),s=Math.sin(rad(p.rotation)),scale=template.width/p.size;
-    let benefit=0;
-    const {x0,x1,y0,y1}=rasterBounds(template,p,bitmap,c,s,scale);
-    const px=template.width*template.pivotX,py=template.height*template.pivotY;
-    for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
-     const dx=x-p.cx,dy=y-p.cy,v=sample(template,(dx*c+dy*s)*scale+px,(-dx*s+dy*c)*scale+py);
-     if(v<=.005)continue;const j=y*w+x,before=other[j],after=Math.max(before,v),target=bitmap.ink[j];
-     benefit+=(target-before)**2-(target-after)**2;indices.push(j);values.push(v);
-    }
+    const indices=[],values=[],benefit=rasterBenefit(p.letter?letters[p.letter]:baseTemplate,p,bitmap,other,indices,values);
     return {...p,benefit,indices:Uint32Array.from(indices),values:Float32Array.from(values)};
    }
-
    function polish(passes){   for(let pass=0;pass<passes;pass++)for(let slot=0;slot<selected.length;slot++){
-    const other=bm.slice();selected.forEach((p,i)=>{if(i!==slot)for(let k=0;k<p.indices.length;k++){const j=p.indices[k];other[j]=Math.max(other[j],p.values[k]);}});
-    const alternatives=rank(slot).slice(0,3);
+    const other=otherInk(slot),alternatives=rank(slot,other).slice(0,3);
     for(const initial of alternatives){
      let best={...initial,benefit:renderedBenefit(initial,other)};
      for(const step of [1,.5,.25])for(let repeat=0;repeat<2;repeat++){
@@ -545,7 +737,7 @@
      best={...best,...measured};
      const index=pool[slot].findIndex(p=>p.letter===initial.letter&&!!p.outside===!!initial.outside);if(index>=0)pool[slot][index]=best;
     }
-    selected[slot]=rank(slot).find(p=>!p.outside)||emptyPose;
+    selected[slot]=rank(slot,other).find(p=>!p.outside)||emptyPose;
    }
 }
    polish(2);
@@ -602,7 +794,7 @@
    const fixed={cx:base?.cx,cy:base?.cy,size:base?.baseSize??base?.size,rotation:base?.baseRotation??base?.rotation??0};
    if(!Object.values(fixed).every(finite)||fixed.size<=0)throw Error('区域识别需要有效的大螺旋定位。');
    if(!region||!['x','y','width','height'].every(k=>finite(region[k]))||region.width<=0||region.height<=0)throw Error('请选择有效的识别区域。');
-   const allowedOptions=new Set(['onProgress','cancelled','maxCandidates','seedLimit']);
+   const allowedOptions=new Set(['onProgress','cancelled','maxCandidates','seedLimit','coarsePruning']);
    if(!options||Object.keys(options).some(k=>!allowedOptions.has(k)))throw Error('不支持的区域识别选项。');
    for(const k of ['onProgress','cancelled'])if(options[k]!==undefined&&typeof options[k]!=='function')throw Error('无效的区域识别回调。');
    const limit=options.maxCandidates??12,seeds=options.seedLimit??6;
@@ -640,14 +832,15 @@
     const bearing=Math.atan2(p.cy-coarseBase.cy,p.cx-coarseBase.cx)*180/Math.PI-90;
     p.angles=[-30,-20,-10,0,10,20,30].map(delta=>{const rotation=normalize(bearing+delta);return {delta,rotation,c:Math.cos(rad(rotation)),s:Math.sin(rad(rotation))};});
    }
-   const names=Object.keys(letters),proposals=[];
+   const names=Object.keys(letters),proposals=[],fastSeeds=options.coarsePruning!==false&&boundedInk(target);
+   const flags=fastSeeds?uniqueFlags(coarseMask):null;
    for(let n=0;n<names.length;n++){
-    check();const letter=names[n],pts=letters[letter].points(96),top=[];
+    check();const letter=names[n],probe=letters[letter].probeData(96),top=[];
     for(const {cx,cy,angles} of centres){
      for(const size of sizes)for(const angle of angles){
       const floor=top.length>=seeds?Math.max(.69,top.at(-1).score):.69;
-      const m=seedSupport(target,pts,cx,cy,size,coarseMask,angle,floor);
-      if(m)insertTop(top,{cx,cy,size,rotation:angle.rotation,delta:angle.delta,...m,letter},seeds,coarseBase.size*.055,15);
+      const m=fastSeeds?fastLetterSeed(target,probe,cx,cy,angle.c*size,angle.s*size,flags,floor,size):support(target,probe.pts,{cx,cy,size,rotation:angle.rotation},coarseMask);
+      if(m&&m.score>floor&&m.uniqueFraction>.35&&m.visible>.95)insertTop(top,{cx,cy,size,rotation:angle.rotation,delta:angle.delta,...m,letter},seeds,coarseBase.size*.055,15);
      }
     }
     proposals.push(...top);progress(options,'region-coarse',(n+1)/Math.max(1,names.length));
@@ -656,7 +849,7 @@
    const factor=image.scale/coarse.scale,refined=[];
    for(let i=0;i<proposals.length;i++){
     check();const p=proposals[i],initial={...p,cx:p.cx*factor,cy:p.cy*factor,size:p.size*factor};
-    const settings={samples:180,steps:[4,2,1],bearingBase:imageBase,minSize:imageBase.size*.33,maxSize:imageBase.size*.44,containsCenter:fineAllowed};
+    const settings={samples:180,steps:[4,2,1],bearingBase:imageBase,minSize:imageBase.size*.33,maxSize:imageBase.size*.44,containsCenter:fineAllowed,coarsePruning:options.coarsePruning};
     const first=refine(near,letters[p.letter],initial,fineMask,settings);
     const next=refine(image,letters[p.letter],first,fineMask,{...settings,samples:420,steps:[2,1,.5,.25]});
     if(fineAllowed(next)&&next.score>.72&&next.uniqueFraction>.35&&next.visible>.95)refined.push({...next,letter:p.letter});
@@ -665,14 +858,7 @@
    diagnostics.refined=refined.length;
    // Compare a full rendered glyph against the untouched crop, excluding base ink.
    // Additional glyphs may overlap this region: this is evidence, never auto-acceptance.
-   function pixelBenefit(p){
-    const template=letters[p.letter],c=Math.cos(rad(p.rotation)),s=Math.sin(rad(p.rotation)),scale=template.width/p.size;let benefit=0;
-    const {x0,x1,y0,y1}=rasterBounds(template,p,image,c,s,scale),px=template.width*template.pivotX,py=template.height*template.pivotY;
-    for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
-     const dx=x-p.cx,dy=y-p.cy,v=sample(template,(dx*c+dy*s)*scale+px,(-dx*s+dy*c)*scale+py);if(v<=.005)continue;
-     const at=y*image.width+x,before=baseInk[at],after=Math.max(before,v),observed=image.ink[at];benefit+=(observed-before)**2-(observed-after)**2;
-    }return benefit;
-   }
+   const pixelBenefit=p=>rasterBenefit(letters[p.letter],p,image,baseInk);
    let ranked=refined.map(p=>({...p,benefit:pixelBenefit(p)})).filter(p=>p.benefit>0).sort((a,b)=>b.benefit-a.benefit);
    const distinct=[];for(const p of ranked)if(!distinct.some(q=>q.letter===p.letter&&Math.hypot(q.cx-p.cx,q.cy-p.cy)<Math.min(q.size,p.size)*.08))distinct.push(p);
    ranked=distinct.slice(0,Math.max(limit,16));
@@ -689,7 +875,7 @@
      }
      if(next===best)break;best=next;
     }
-    ranked[n]={...best,...support(image,letters[best.letter].points(420),best,{width:image.width,height:image.height,ink:baseInk})};
+    ranked[n]={...best,...support(image,letters[best.letter].probePoints(420),best,{width:image.width,height:image.height,ink:baseInk})};
     progress(options,'region-verify',(n+1)/Math.max(1,ranked.length));
    }
    ranked.sort((a,b)=>b.benefit-a.benefit);

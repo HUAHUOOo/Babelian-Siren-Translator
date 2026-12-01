@@ -12,6 +12,21 @@ for(const scale of [1,5,10,20])for(const angle of [0,47,90,-90,179]){
  const g=group(scale,angle),before=JSON.stringify(g),old=legacy.analyze(g,true),next=geometry.analyze(g,true);assert.equal(C.read({mode:'review',groups:[g]},()=>old).text,'BA');assert.equal(C.read({mode:'review',groups:[g]},()=>next).text,'AB');
  assert(next.items[0].contactRecovered);assert(next.items[0].orderSensitive);assert.equal(next.items[0].first.method,'stroke-width');assert.deepEqual(next.items[0].hits.slice(1),old.items[0].hits);assert.deepEqual(next.items[1],old.items[1]);assert.equal(JSON.stringify(g),before);assert.equal(geometry.analyze(g,true),next);cases++;
 }
+// At y=9.64 the early letter ends about .142 pixels (.0071 base widths)
+// away. The late crossing disappears under one nominal stability probe.
+const bandLetter=a.slice(),gapBase=new Uint8Array(400);
+for(let x=0;x<20;x++)gapBase[10*20+x]=255;
+for(let x=15;x<=16;x++)bandLetter[10*20+x]=75;
+const bandArgs={...args,path:{points:[[0,9.64],[19,9.64]]},masks:{...args.masks,A:{...args.masks.A,alpha:bandLetter}}};
+const wide=I.prepare(bandArgs),gap=I.prepare({...bandArgs,masks:{...bandArgs.masks,base:{...args.masks.base,alpha:gapBase}}});
+for(const scale of [1,5,10])for(const angle of [0,47,-90,179]){
+ const g=group(scale,angle),touch=wide.analyze(g,true).items[0],separate=gap.analyze(g,true).items[0];
+ assert(touch.orderSensitive&&separate.orderSensitive);
+ assert(touch.contactRecovered);assert.equal(touch.first.method,'stroke-width');
+ const rad=angle*Math.PI/180,normal=(-(touch.first.x-g.cx)*Math.sin(rad)+(touch.first.y-g.cy)*Math.cos(rad))/scale;
+ assert(Math.abs(normal-9.48)<1e-9,'Only the second normal band reaches this contact');
+ assert(!separate.contactRecovered);assert.deepEqual(separate.hits,touch.hits.slice(1));
+}
 const g=group(),old=legacy.analyze(g,true),noBaseInk=I.prepare({...args,masks:{...args.masks,base:{...args.masks.base,alpha:new Uint8Array(400)}}});assert.deepEqual(noBaseInk.analyze(g,true),old,'No base ink means no recovery, even if the letter is close');
 const short=a.slice();for(let y=7;y<=9;y++)for(let x=3;x<=5;x++)short[y*20+x]=0;const shortGeometry=I.prepare({...args,masks:{...args.masks,A:{...args.masks.A,alpha:short}}});assert(!shortGeometry.analyze(group(),true).items[0].contactRecovered,'Isolated tiny contact cannot reorder');
 for(const change of [p=>{p.contact={x:108,y:109.6};},p=>{delete p.fit;}]){const g=group();change(g.items[0]);const before=JSON.stringify(g),next=geometry.analyze(g,true);assert(!next.items[0].contactRecovered);assert.equal(JSON.stringify(g),before);}
