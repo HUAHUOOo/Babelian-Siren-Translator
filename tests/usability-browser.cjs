@@ -32,8 +32,15 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
   await page.locator('#ocr-formatted').evaluate(n=>{n.value=n.value.replace('palace','xxxxxx');n.dispatchEvent(new Event('input',{bubbles:true}));n.setSelectionRange(2,2);n.click();});assert(await page.locator('#ocr-location-review').isDisabled());assert(!(await page.locator('#ocr-location-preview').isVisible()));assert.equal(await page.evaluate(()=>JSON.stringify(BABELIAN_APP.ocr.snapshot().result)),before);
   await page.locator('#language-back').click();await page.locator('#language-open-siren').click();await page.locator('#siren-add-group').click();await page.locator('#siren-open-add').click();await page.locator('#siren-keyboard button[aria-label="塞壬字母 A"]').click();
   await page.locator('#siren-batch-toggle').click();await page.locator('#siren-source-text').fill('ABC');await page.locator('#siren-from-text').click();
-  const doc=await page.evaluate(()=>JSON.stringify(BABELIAN_APP.siren.snapshot()));assert.equal(await page.locator('#siren-reading-demo').evaluate(n=>n.open),false);await page.locator('#siren-reading-demo summary').click();assert.match(await page.locator('#siren-reading-status').textContent(),/第 1 \/ 3 步/);
-  await page.locator('#siren-reading-next').click();assert.match(await page.locator('#siren-reading-status').textContent(),/第 2 \/ 3 步/);await page.locator('#siren-editor-area').screenshot({path:path.join(__dirname,'qa/usability-reading-demo-'+width+'.png')});await page.locator('#siren-reading-play').click();await page.waitForTimeout(1300);assert.match(await page.locator('#siren-reading-status').textContent(),/第 3 \/ 3 步/);assert.equal(await page.evaluate(()=>JSON.stringify(BABELIAN_APP.siren.snapshot())),doc);await page.locator('#siren-reading-demo summary').click();assert.equal(await page.locator('#siren-reading-play').textContent(),'播放');
+  const doc=await page.evaluate(()=>JSON.stringify(BABELIAN_APP.siren.snapshot()));assert.equal(await page.locator('#siren-reading-demo').evaluate(n=>n.open),false);
+  const waitForStep=step=>page.locator('#siren-reading-status').filter({hasText:`第 ${step} / 3 步`}).waitFor();
+  await page.locator('#siren-reading-demo summary').click();await waitForStep(1);
+  await page.locator('#siren-reading-next').click();await waitForStep(2);
+  await page.locator('#siren-editor-area').screenshot({path:path.join(__dirname,'qa/usability-reading-demo-'+width+'.png')});
+  await page.locator('#siren-reading-play').click();await waitForStep(3);
+  assert.equal(await page.evaluate(()=>JSON.stringify(BABELIAN_APP.siren.snapshot())),doc);
+  await page.locator('#siren-reading-demo summary').click();
+  await page.locator('#siren-reading-play').filter({hasText:/^播放$/}).waitFor({state:'attached'});
   await page.locator('#language-back').click();await page.locator('#language-open-siren').click();assert.equal(await page.locator('#siren-reading-demo').evaluate(n=>n.open),false);assert.equal(await page.evaluate(()=>JSON.stringify({...localStorage})),beforeStorage);assert.deepEqual(errors,[]);assert.deepEqual(requests,[]);assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   fs.mkdirSync(path.join(__dirname,'qa'),{recursive:true});await page.screenshot({path:path.join(__dirname,'qa/usability-'+width+'.png'),fullPage:true});await page.close();console.log('PASS usability '+width+'px: real auto-selection/undo/image Worker, word-to-pixel links and edit invalidation, read-only Siren demo/navigation/stop, no state/network/error/overflow.');
  }}finally{await browser.close();}

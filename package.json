@@ -1,6 +1,6 @@
 {
   "name": "babelian-siren-translator",
-  "version": "1.12.5",
+  "version": "1.12.6",
   "private": true,
   "description": "Babelian & Siren Translator: offline glyph generation, screenshot recognition and manual review for Aeon Trespass: Odyssey",
   "scripts": {
@@ -25,6 +25,8 @@
     "test:ocr-pending-browser": "node tests/ocr-pending-browser.cjs",
     "test:ocr-work-browser": "node tests/ocr-work-browser.cjs",
     "test:browser": "node tests/smoke.cjs",
+    "test:browser-all": "node scripts/run-browser-tests.cjs",
+    "test:siren-contact-browser": "node tests/siren-contact-button-browser.cjs",
     "test:deep-browser": "node tests/deep-browser.cjs",
     "test:navigation-browser": "node tests/navigation-browser.cjs",
     "test:theme-browser": "node tests/ui-theme-browser.cjs",

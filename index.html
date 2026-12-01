@@ -1401,7 +1401,12 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
   };
 })(typeof globalThis!=='undefined'?globalThis:this,function(Compact){
   'use strict';
-  const SIZE=32;
+  const SIZE=32,SAMPLED_XS0=new Int32Array(64),SAMPLED_XS1=new Int32Array(64);
+  let lastYield=0;
+  async function yieldSlice(force=false){
+    const now=Date.now();
+    if(force||now-lastYield>=16){await new Promise(resolve=>setTimeout(resolve,0));lastYield=Date.now();}
+  }
   function pop(n){n-=(n>>>1)&0x55555555;n=(n&0x33333333)+((n>>>2)&0x33333333);return (((n+(n>>>4))&0x0f0f0f0f)*0x01010101)>>>24;}
   function bounds(m,x0=0,y0=0,x1=m.width,y1=m.height){
     let left=x1,top=y1,right=-1,bottom=-1;
@@ -1450,15 +1455,34 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
   // >=2 vote bit-for-bit identical at both descriptor resolutions. Avoid a
   // global descriptor cache: correction masks may change in place.
   function sampledRows(mask,box,size){
-    const stride=size>>>5,rows=new Uint32Array(size*stride),xs0=new Int32Array(size),xs1=new Int32Array(size);let count=0;
+    const mw=mask.width,mw1=mw-1,mh1=mask.height-1,md=mask.data,bx=box.x,by=box.y,bw=box.width,bh=box.height;
+    const stride=size>>>5,rows=new Uint32Array(size*stride),xs0=SAMPLED_XS0,xs1=SAMPLED_XS1;
+    let count=0;
     for(let x=0;x<size;x++){
-      xs0[x]=Math.min(mask.width-1,Math.floor(box.x+(x+.25)*box.width/size));
-      xs1[x]=Math.min(mask.width-1,Math.floor(box.x+(x+.75)*box.width/size));
+      const a=Math.floor(bx+(x+.25)*bw/size),b=Math.floor(bx+(x+.75)*bw/size);
+      xs0[x]=a>mw1?mw1:a;xs1[x]=b>mw1?mw1:b;
     }
+    let prevY0=-1,prevY1=-1,prevLo=0,prevHi=0,prevCnt=0;
     for(let y=0;y<size;y++){
-      const y0=Math.min(mask.height-1,Math.floor(box.y+(y+.25)*box.height/size))*mask.width;
-      const y1=Math.min(mask.height-1,Math.floor(box.y+(y+.75)*box.height/size))*mask.width;
-      for(let x=0;x<size;x++)if(mask.data[y0+xs0[x]]+mask.data[y0+xs1[x]]+mask.data[y1+xs0[x]]+mask.data[y1+xs1[x]]>=2){rows[y*stride+(x>>>5)]|=1<<(x&31);count++;}
+      const ry0=Math.floor(by+(y+.25)*bh/size),ry1=Math.floor(by+(y+.75)*bh/size);
+      const y0=(ry0>mh1?mh1:ry0)*mw,y1=(ry1>mh1?mh1:ry1)*mw;
+      if(y0===prevY0&&y1===prevY1){
+        if(stride===1)rows[y]=prevLo;else{rows[y*2]=prevLo;rows[y*2+1]=prevHi;}
+        count+=prevCnt;continue;
+      }
+      prevY0=y0;prevY1=y1;
+      let lo=0,hi=0;
+      if(y0===y1){
+        for(let x=0;x<32;x++)if(md[y0+xs0[x]]|md[y0+xs1[x]])lo|=1<<x;
+        if(stride===2)for(let x=0;x<32;x++)if(md[y0+xs0[x+32]]|md[y0+xs1[x+32]])hi|=1<<x;
+      }else{
+        for(let x=0;x<32;x++)if(md[y0+xs0[x]]+md[y0+xs1[x]]+md[y1+xs0[x]]+md[y1+xs1[x]]>=2)lo|=1<<x;
+        if(stride===2)for(let x=0;x<32;x++)if(md[y0+xs0[x+32]]+md[y0+xs1[x+32]]+md[y1+xs0[x+32]]+md[y1+xs1[x+32]]>=2)hi|=1<<x;
+      }
+      prevLo=lo>>>0;prevHi=hi>>>0;
+      if(stride===1){rows[y]=prevLo;prevCnt=pop(prevLo);}
+      else{rows[y*2]=prevLo;rows[y*2+1]=prevHi;prevCnt=pop(prevLo)+pop(prevHi);}
+      count+=prevCnt;
     }
     return {rows,count};
   }
@@ -1489,25 +1513,47 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
     return items.map(item=>({id:item.id,...describe(item,undefined,options.detail!==false)}));
   }
   function matchDescriptor(candidate,templates){
-    const ranked=[];
-    for(const t of templates){
-      if(!t.count||!candidate?.count)continue;
-      const aspect=Math.abs(Math.log(candidate.ratio/t.ratio));if(aspect>.38)continue;
+    if(!candidate?.count)return [];
+    const cRows=candidate.rows,cWide=candidate.wide,cCount=candidate.count,cRatio=candidate.ratio,cFine=candidate.fine;
+    const shortlist=[];
+    for(let idx=0;idx<templates.length;idx++){
+      const t=templates[idx];
+      if(!t.count)continue;
+      const aspect=Math.abs(Math.log(cRatio/t.ratio));
+      if(aspect>.38)continue;
+      const tRows=t.rows,tWide=t.wide;
       let overlap=0,near1=0,near2=0;
-      for(let i=0;i<SIZE;i++){overlap+=pop(candidate.rows[i]&t.rows[i]);near1+=pop(candidate.rows[i]&t.wide[i]);near2+=pop(t.rows[i]&candidate.wide[i]);}
-      const total=candidate.count+t.count;
+      for(let i=0;i<SIZE;i++){const cr=cRows[i],tr=tRows[i];overlap+=pop(cr&tr);near1+=pop(cr&tWide[i]);near2+=pop(tr&cWide[i]);}
+      const total=cCount+t.count;
       const coarse=.64*(2*overlap/total)+.36*((near1+near2)/total);
+      // Fine similarity is at most one. References can add at most .06
+      // and only when the native score reaches the reference gate.
+      const maxNative=Math.max(0,.7*coarse+.3-.38*aspect);
+      const maxScore=t.references&&maxNative>=.65?maxNative+.06:maxNative;
+      shortlist.push({t,idx,coarse,aspect,maxScore});
+    }
+    shortlist.sort((a,b)=>b.maxScore-a.maxScore||a.idx-b.idx);
+    const top=[];
+    for(let k=0;k<shortlist.length;k++){
+      const item=shortlist[k];
+      if(top.length===5&&item.maxScore<top[4].score-1e-12)break;
+      const t=item.t;
       // Fine wedges add detail, coarse shape stays dominant for noisy scans.
-      const fine=candidate.fine&&t.fine?fineScore(candidate.fine,t.fine):coarse;
-      const nativeScore=Math.max(0,.7*coarse+.3*fine-.38*aspect);
+      const fine=cFine&&t.fine?fineScore(cFine,t.fine):item.coarse;
+      const nativeScore=Math.max(0,.7*item.coarse+.3*fine-.38*item.aspect);
       let score=nativeScore;
       if(t.references&&nativeScore>=.65){
         const local=matchDescriptor(candidate,t.references);
         if(local.length>=2)score=Math.max(score,Math.min(nativeScore+.06,(local[0].score+local[1].score)/2));
       }
-      ranked.push({id:t.id,score,...(t.references?{nativeScore}:{})});
+      let at=top.length;
+      while(at>0&&(score>top[at-1].score||score===top[at-1].score&&item.idx<top[at-1].idx))at--;
+      if(at<5){
+        if(top.length===5)top.pop();
+        top.splice(at,0,{id:t.id,score,idx:item.idx,...(t.references?{nativeScore}:{})});
+      }
     }
-    return ranked.sort((a,b)=>b.score-a.score).slice(0,5);
+    return top.map(({idx,...rest})=>rest);
   }
   function rowBands(mask,oneLine=false,templates=[]){
     const box=bounds(mask);if(!box)return [];
@@ -1737,9 +1783,9 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
     for(let i=0;i<bands.length;i++){
       if(options.cancelled?.())throw Error('已取消识别。');
       let rowCache=null;
-      let tokens=recognizeLine(mask,bands[i],templates),segmentation;
-      const box=bands[i],baseline={box,tokens};
       const getRowCache=()=>rowCache||(rowCache=new Map());
+      let tokens=recognizeLine(mask,bands[i],templates,false,getRowCache()),segmentation;
+      const box=bands[i],baseline={box,tokens};
       // Printed glyphs can touch through several dark pixels rather than
       // a one-pixel bridge. Offer additional local projection valleys, then
       // compare the complete row using the same image-only objective. Do not
@@ -1804,7 +1850,7 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
       count+=tokens.length;
       if(count>1500)throw Error('内容超过1500个字形，请分段识别。');
       lines.push({box:bands[i],tokens,...(segmentation?{segmentation}:{})});progress({done:i+1,total:bands.length});
-      await new Promise(resolve=>setTimeout(resolve,0));
+      await yieldSlice();
     }
     if(options.cancelled?.())throw Error('已取消识别。');
     return {lines,threshold:mask.threshold,polarity:mask.polarity,width:mask.width,height:mask.height,detail:options.detail!==false};
@@ -1912,8 +1958,7 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
           // become extra evidence for a wider or more fragmented candidate.
           pass.box=mapBox(pass.box);pass.tokens=tokens.map(t=>({...t,certain:t.certain&&t.box.height/3>=30,box:mapBox(t.box)}));passes.push(pass);
           if(evidence>quality+.008){chosen=pass;quality=evidence;selectedThreshold=threshold;}
-          progress({done:row+1,total:baseline.lines.length,pass:2});
-          await new Promise(resolve=>setTimeout(resolve,0));
+          await yieldSlice();
         }
       }
       if(chosen!==original){
@@ -1930,6 +1975,8 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
       }
       lines.push(chosen);count+=chosen.tokens.length;
       if(count>1500)throw Error('内容超过1500个字形，请分段识别。');
+      progress({done:row+1,total:baseline.lines.length,pass:2,stage:'small-rows'});
+      await yieldSlice();
     }
     if(options.cancelled?.())throw Error('已取消识别。');
     return {...baseline,lines,samplingRefinement:{rows:refined,scale:3}};
@@ -2125,7 +2172,7 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
             return {...token,score};
           });
           try{
-            const tokens=recognizeLine(mask,line.box,adapted,'components');
+            const tokens=recognizeLine(mask,line.box,adapted,'components',new Map());
             const differs=tokens.length!==line.tokens.length||tokens.some((token,i)=>token.id!==line.tokens[i]?.id);
             // Local evidence gates already require a meaningful gain in every
             // changed region. A fixed whole-row gain dilutes that evidence as
@@ -2148,8 +2195,8 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
         }
       }
       lines.push(selected);count+=selected.tokens.length;
-      progress({done:row+1,total:baseline.lines.length,pass:4});
-      await new Promise(resolve=>setTimeout(resolve,0));
+      progress({done:row+1,total:baseline.lines.length,pass:4,stage:'repeated'});
+      await yieldSlice();
     }
     if(options.cancelled?.())throw Error('已取消识别。');
     return changed&&count<=1500?{...baseline,lines,pageRefinement:{rows:changed}}:baseline;
@@ -2184,7 +2231,7 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
     }
     return {mask:{width,height,data:out,threshold:coreTh,polarity},fences};
   }
-  async function refineFadedRows(gray,image,baseline,chosen,templates,background,options){
+  async function refineFadedRows(gray,image,baseline,chosen,templates,background,options,progress){
     if(options.threshold!=null||options.detail===false||imageEvidence(chosen)>=.78||!chosen.lines.some(l=>l.box.height>=40))return chosen;
     const dark=baseline.polarity==='dark',span=background-baseline.threshold;
     if(Math.abs(span)<18)return chosen;
@@ -2231,16 +2278,18 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
       }
       if(selected!==current)changed++;
       lines.push(selected);count+=selected.tokens.length;
-      if(count>1500)return chosen;
-      await new Promise(resolve=>setTimeout(resolve,0));
+      progress({done:row+1,total:chosen.lines.length,pass:5,stage:'faded'});
+      await yieldSlice(row===0||row===chosen.lines.length-1);
+      if(count>1500)break;
     }
-    return changed?{...chosen,lines,fadedRefinement:{rows:changed}}:chosen;
+    if(options.cancelled?.())throw Error('已取消识别。');
+    return changed&&count<=1500?{...chosen,lines,fadedRefinement:{rows:changed}}:chosen;
   }
   async function recognizeRaster(image,templateMasks,options={},progress=()=>{},shared=null){
     const grayData=grayImage(image),{gray,hist}=grayData;
     const mask=binarizeGray(gray,hist,image.width,image.height,options),templates=prepareTemplates(templateMasks,options);
     if(shared){shared.grayData=grayData;shared.templates=templates;}
-    const baseline=await recognizeMask(mask,templates,options,p=>progress({...p,pass:1}));
+    const baseline=await recognizeMask(mask,templates,options,p=>progress({...p,pass:1,stage:'baseline'}));
     // A manual threshold is authoritative. Keep the coarse comparison as an
     // explicit single-pass fallback; only automatic fine comparison sweeps.
     if(options.threshold!=null||options.detail===false||!baseline.lines.length)return baseline;
@@ -2259,7 +2308,7 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
       return baseline.lines.filter(l=>l.box.height>=30).length>=3?refineRepeatedGlyphs(image,refined,templates,options,progress,grayData):refined;
     }
     const passes=[baseline];let previousMask=mask;
-    for(const threshold of thresholds){
+    for(const [idx,threshold] of thresholds.entries()){
       if(options.cancelled?.())throw Error('已取消识别。');
       const variant=binarizeGray(gray,hist,image.width,image.height,{threshold,polarity:mask.polarity});
       if(variant.data.every((v,i)=>v===previousMask.data[i]))continue;
@@ -2268,7 +2317,7 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
       try{
         const bands=rowBands(variant,options.oneLine,templates);
         if(bands.length!==baseline.lines.length||bands.some((b,i)=>overlap(b,baseline.lines[i].box)<.8))continue;
-        result=await recognizeMask(variant,templates,options,p=>progress({...p,pass:passes.length+1}),bands);
+        result=await recognizeMask(variant,templates,options,p=>progress({...p,pass:passes.length+1,stage:'threshold',passIndex:idx+1,passTotal:thresholds.length}),bands);
       }
       catch(error){
         if(options.cancelled?.())throw error;
@@ -2297,7 +2346,7 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
     chosen=thresholdConsensus(chosen,passes);
     const result={...chosen,thresholdSearch:{baseline:baseline.threshold,selected:chosen.threshold,passes:passes.map(p=>({threshold:p.threshold,evidence:imageEvidence(p)}))}};
     const repeated=await refineRepeatedGlyphs(image,result,templates,options,progress,grayData);
-    return refineFadedRows(gray,image,baseline,repeated,templates,background,options);
+    return refineFadedRows(gray,image,baseline,repeated,templates,background,options,progress);
   }
   function prepareVectorProfile(profile,ids){
     if(profile?.encoding==='deflate-rows-v1'){
@@ -2358,9 +2407,9 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
     const delta=result.polarity==='dark'?8:-8,preferred=result.threshold+delta,altThreshold=preferred<0||preferred>254?result.threshold-delta:preferred;
     let alternate=null,checked=0,changed=0;
     const lines=[];
-    for(const row of result.lines){
+    for(const [row,line] of result.lines.entries()){
       if(options.cancelled?.())throw Error('已取消识别。');
-      const tokens=row.tokens.map(token=>{
+      const tokens=line.tokens.map(token=>{
         if(token.certain||token.manual||!token.id||token.box.height<16)return token;
         checked++;
         const first=vectorWinner(describe(mask,token.box),templates,token.id,token.box.height,profile);
@@ -2372,8 +2421,11 @@ globalThis.BabelianVectorTemplateProfile={"version":1,"encoding":"deflate-rows-v
         changed++;
         return {...token,id:first.id,score:candidate.score,certain:false,candidates:[candidate,...token.candidates.filter(c=>c.id!==first.id)],vectorRefinement:{from:token.id,minScore:Math.min(first.score,second.score)}};
       });
-      lines.push({...row,tokens});
+      lines.push({...line,tokens});
+      progress({done:row+1,total:result.lines.length,pass:6,stage:'vector'});
+      await yieldSlice(row===0||row===result.lines.length-1);
     }
+    if(options.cancelled?.())throw Error('已取消识别。');
     return {...result,lines,vectorReview:{checked,changed}};
   }
   function tokenGlyph(token){return token.id||token.candidates?.[0]?.id||null;}
@@ -3114,7 +3166,8 @@ return {deep};
 })(typeof globalThis!=='undefined'?globalThis:this,function(domainTerms){
  'use strict';
  domainTerms=domainTerms||{};
- const DOMAIN='aeon trespass odyssey babelian siren sirens strider dahaka dionysian alchemy thnitos khrusos umbral antinomy ambrosia aether arcology irem poseidon poseidons alitheia argo argonaut argonauts titan titans primordial primordials ur fleece sisyphus pandora hermes trismegistus petrified dissipate coalesce seawater amorphous storybook unbestowed rot defragged rebooting git';
+ const DOMAIN='aeon trespass odyssey babelian siren sirens strider dahaka dionysian alchemy thnitos khrusos umbral antinomy ambrosia aether arcology irem poseidon poseidons alitheia argo argonaut argonauts titan titans primordial primordials ur fleece sisyphus pandora hermes trismegistus petrified dissipate coalesce seawater amorphous storybook unbestowed rot defragged rebooting git '+
+   'myrmidon myrmidons asphodel lethe katabasis anabasis starbound bloodbound soulbound oathbound worldbreaker godslayer titanborn stygian chthonic cocytus phlegethon acheron tartarean elysian promethean daedalian labrys mnestis triskelion hermesian';
  const VERBS=new Set('is are was were be been has have had can may must will would should falls coils stirs comes awaits turns carries treats want win lose see sees think granted saw ends remains knows know broken lies stands begins find finds feel feels hear hears sense senses observe observes fade fades understand understands realize realizes notice notices remember remembers explain explains declare declares report reports'.split(' '));
  const COPULAS=new Set('is are was were'.split(' '));
  const DEPENDENT=new Set('and but or nor neither either also not as than that which who whom whose what when where why how whatever whoever whenever wherever whether if unless because since while whilst whereas though although before after until once so except including with without of for from to in into on onto at by through under over between among near around against about despite during'.split(' '));
@@ -3824,7 +3877,16 @@ globalThis.BabelianOCRUI={
     }))).catch(e=>{templatesPromise=null;throw e;});
     templates=await templatesPromise;if(prepare)prepared=OCR.prepareTemplates(templates,options());return templates;
   }
-  function progress(p){message(`正在按图形匹配${p.pass>1?'（细笔画复核）':''}：${p.done} / ${p.total} 行…`);}
+  function progress(p){
+    let label='';
+    if(p.stage==='threshold')label=`多阈值细笔画复核${p.passTotal>1?` ${p.passIndex}/${p.passTotal}`:''}`;
+    else if(p.stage==='small-rows')label='小字号亚像素复核';
+    else if(p.stage==='repeated'||p.pass===4)label='同页重复字形复核';
+    else if(p.stage==='faded'||p.pass===5)label='淡化笔尾复核';
+    else if(p.stage==='vector'||p.pass===6)label='矢量辅助复核';
+    else if(p.pass>1)label='细笔画复核';
+    message(`正在按图形匹配${label?`（${label}）`:''}：${p.done} / ${p.total} 行…`);
+  }
   async function recognize(){
     if(!source||busy)return;
     if(result&&!confirm('重新识别会替换本次结果和手动校正，继续吗？'))return;

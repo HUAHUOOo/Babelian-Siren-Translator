@@ -18,7 +18,11 @@ const url=pathToFileURL(path.resolve(__dirname,'../index.html')).href;
   await page.evaluate(()=>{const cv=document.createElement('canvas');cv.width=420;cv.height=170;const ctx=cv.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,420,170);ctx.fillStyle='#222';for(let line=0;line<2;line++)for(let token=0;token<4;token++)ctx.fillRect(15+token*95,20+line*80,65,45);const bytes=Uint8Array.from(atob(cv.toDataURL().split(',')[1]),ch=>ch.charCodeAt(0)),data=new DataTransfer();data.items.add(new File([bytes],'work-fixture.png',{type:'image/png'}));document.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));});
   await page.waitForFunction(()=>!document.getElementById('ocr-run').disabled);
   await page.locator('#ocr-run').click();await page.locator('#ocr-results').waitFor();
-  assert.deepEqual(await page.evaluate(()=>__testOptions),{polarity:'auto',threshold:null,oneLine:false,detail:true});
+  const defaults=await page.evaluate(()=>{
+   const {vectorProfile,...options}=__testOptions;
+   return {...options,bundledProfile:!!vectorProfile&&vectorProfile===BabelianVectorTemplateProfile};
+  });
+  assert.deepEqual(defaults,{polarity:'auto',threshold:null,oneLine:false,detail:true,bundledProfile:true});
   const snapshot=()=>page.evaluate(()=>BABELIAN_APP.ocr.snapshot()),result=async()=>(await snapshot()).result;
   const baseline=await result(),stored=await page.evaluate(()=>JSON.stringify({...localStorage}));
   await page.locator('#ocr-punctuate').uncheck();const edited=(await page.locator('#ocr-formatted').inputValue())+'!';await page.locator('#ocr-formatted').fill(edited);

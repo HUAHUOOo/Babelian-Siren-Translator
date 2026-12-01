@@ -17,7 +17,7 @@ function invertImage(img){
 
 // Render synthetic rows whose vertical tails taper smoothly toward gray paper
 // so Otsu truncates the lower portion while row-fenced hysteresis recovers it.
-function drawFadedParchment(rows,{height=56,gap=3,bg=206,ink=36,fadeStart=.55,fadeEnd=186}={}){
+function drawFadedParchment(rows,{height=56,gap=3,bg=206,ink=36,fadeStart=.55,fadeEnd=186,cleanRows=0}={}){
   const margin=12,rowGap=8,rowStep=height+rowGap;
   const width=Math.max(...rows.map(row=>row.reduce((s,id)=>s+Math.round(rasters[id].width/rasters[id].height*height)+gap,margin*2)));
   const totalH=rows.length*rowStep+margin*2;
@@ -36,7 +36,7 @@ function drawFadedParchment(rows,{height=56,gap=3,bg=206,ink=36,fadeStart=.55,fa
       const src=rasters[id],w=Math.round(src.width/src.height*height);
       for(let y=0;y<height;y++){
         const frac=y/(height-1);
-        const strokeTone=frac<=fadeStart?ink:Math.round(ink+(fadeEnd-ink)*(frac-fadeStart)/(1-fadeStart));
+        const strokeTone=ri>=rows.length-cleanRows||frac<=fadeStart?ink:Math.round(ink+(fadeEnd-ink)*(frac-fadeStart)/(1-fadeStart));
         for(let xx=0;xx<w;xx++){
           const sx=Math.min(src.width-1,Math.floor((xx+.5)*src.width/w));
           const sy=Math.min(src.height-1,Math.floor((y+.5)*src.height/height));
@@ -163,9 +163,44 @@ async function run(){
   assert.equal(formatter.suggest({text:'MemorydefraggedRebooting',spans:[]},{punctuate:false}).text,'Memory defragged Rebooting');
   assert.equal(formatter.suggest({text:'Gitgood!/?',spans:[]},{punctuate:false}).text,'Git good!/?');
 
-  // 6. Cancellation inside fadedRefinement
-  let cancelled=false;
-  await assert.rejects(OCR.recognize(faded,masks,{cancelled:()=>cancelled},p=>{if(p.pass===3)cancelled=true;}),/取消/);
+  // Three clean rows provide independent references. The remaining faded
+  // rows keep enough pending tokens to enter both faded and vector review.
+  const rows=Array.from({length:9},(_,i)=>i<6?fadedRows[0]:['B','e','g','B','e','g']);
+  const page=drawFadedParchment(rows,{height:70,gap:4,bg:204,ink:34,fadeStart:.32,fadeEnd:192,cleanRows:3});
+  const vectorProfile=require('../scripts/apk-resources.cjs').load(path.resolve(__dirname,'..')).recognition;
+  const events=[];
+  const result=await OCR.recognize(page,masks,{vectorProfile},p=>events.push(p));
+  const expectedEvents=[];
+  for(const [pass,stage,extra] of [[1,'baseline'],[2,'threshold',{passIndex:1,passTotal:2}],
+    [3,'threshold',{passIndex:2,passTotal:2}],[4,'repeated'],[5,'faded'],[6,'vector']]){
+    for(let done=1;done<=rows.length;done++)expectedEvents.push({done,total:rows.length,pass,stage,...extra});
+  }
+  assert.deepEqual(events,expectedEvents);
+  assert(result.vectorReview.checked>0);
+
+  // Use the normal recognize() entry point with all row match-cache arguments
+  // discarded. Keep the uncached path out of the production API.
+  const signature='function recognizeLine(';
+  assert.equal(src.split(signature).length,2);
+  const uncachedSource=src.replace(signature,
+    'function recognizeLine(mask,box,templates,mode){return uncachedLine(mask,box,templates,mode);} function uncachedLine(');
+  const uncached={exports:{}};
+  vm.compileFunction(uncachedSource,['module','require'])(uncached,undefined);
+  assert.deepEqual(result,await uncached.exports.recognize(page,masks,{vectorProfile}));
+
+  for(const stage of ['faded','vector']){
+    let cancelled=false;
+    const seen=[];
+    const options={cancelled:()=>cancelled,...(stage==='vector'?{vectorProfile}:{})};
+    await assert.rejects(OCR.recognize(page,masks,options,p=>{
+      if(p.stage===stage){
+        seen.push(p.done);
+        // Queue cancellation as UI input arriving while the engine yields.
+        if(p.done===(stage==='vector'?1:rows.length))setTimeout(()=>{cancelled=true;},0);
+      }
+    }),/取消/);
+    assert.deepEqual(seen,stage==='vector'?[1]:rows.map((_,i)=>i+1));
+  }
 
   console.log('PASS local recovery & formatting: mixed-height threshold search, row-fenced faded hysteresis (polarity/opaque/guards), local weak-token cut recovery, height-scaled reference grid, a_word whole-word boundary and terms.');
 }

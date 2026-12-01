@@ -19,12 +19,19 @@ assert.deepEqual(fs.readdirSync(path.join(root,'tests/fixtures')).sort(),['babel
 function walk(dir){return fs.readdirSync(path.join(root,dir),{withFileTypes:true}).flatMap(entry=>entry.isDirectory()?walk(path.join(dir,entry.name)):[path.join(dir,entry.name).split(path.sep).join('/')]);}
 const rootEntries=fs.readdirSync(root,{withFileTypes:true});
 const publicRoots=new Set(['.gitignore','.gitattributes','README.md','BABELIAN.md','SIREN.md','package.json','package-lock.json','index.html']);
-const allowedDirectories=new Set(['.git','src','scripts','integration','resources','tests','dist','node_modules','test-results','playwright-report']);
+const allowedDirectories=new Set(['.git','.github','src','scripts','integration','resources','tests','dist','node_modules','test-results','playwright-report']);
 for(const entry of rootEntries){
  if(entry.name==='.git'){assert(entry.isDirectory()||entry.isFile()&&/^gitdir: /.test(read('.git')),'Invalid worktree metadata');continue;}
  assert(entry.isDirectory()?allowedDirectories.has(entry.name):publicRoots.has(entry.name),`Unexpected release-root input or payload: ${entry.name}`);
 }
-const published=[...walk('src'),...walk('scripts'),...walk('integration'),...walk('resources'),...rootEntries.filter(entry=>entry.isFile()&&entry.name!=='.git').map(entry=>entry.name)];
+const workflows=walk('.github');
+for(const file of workflows){
+ assert(/^\.github\/workflows\/.+\.ya?ml$/.test(file)&&fs.lstatSync(path.join(root,file)).isFile(),`Only workflow YAML files may ship in .github: ${file}`);
+ // Images and archives cannot enter the allowlist by taking a YAML suffix.
+ const yaml=new TextDecoder('utf-8',{fatal:true}).decode(fs.readFileSync(path.join(root,file)));
+ assert(!/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(yaml),`Binary payload in workflow: ${file}`);
+}
+const published=[...workflows,...walk('src'),...walk('scripts'),...walk('integration'),...walk('resources'),...rootEntries.filter(entry=>entry.isFile()&&entry.name!=='.git').map(entry=>entry.name)];
 assert.equal(hash(read('resources/apk/manifest.json').replace(/\r\n/g,'\n')),'58efbcc9b700d2062e62e1ba62173bbc21ede26a6455277213c41d8872ac8f5c','APK release manifest changed unexpectedly');
 const apk=require('../scripts/apk-resources.cjs').load(root).manifest;
 const apkAllowed=new Set(['resources/apk/manifest.json','resources/apk/README.md','resources/apk/NOTICE.md',...Object.keys(apk.files).map(n=>'resources/apk/'+n)]);
@@ -32,7 +39,7 @@ assert.deepEqual(walk('resources').sort(),[...apkAllowed].sort(),'Only explicitl
 const excluded=/CipherProofreading|\bproof-(?:open|home|queue|import|feedback)\b|__PROOFREADING_[A-Z_]+__|\bindexedDB\b|ato-cipher-(?:proofreading|collection)|\bproofreading\s*[:.]|proofreading[-.]|import-feedback-workbench/i;
 for(const file of published){
  assert(!excluded.test(file),`Private feature filename in public release: ${file}`);
- if(/\.(?:js|cjs|py|html|css|md|json|txt|patch)$/i.test(file))assert(!excluded.test(read(file)),`Private feature code, hooks, payload or docs in ${file}`);
+ if(/\.(?:js|cjs|py|html|css|md|json|txt|patch|ya?ml)$/i.test(file))assert(!excluded.test(read(file)),`Private feature code, hooks, payload or docs in ${file}`);
 }
 for(const file of [...walk('tests'),...published]){
  if(file.startsWith('tests/qa/'))continue;

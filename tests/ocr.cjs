@@ -23,13 +23,76 @@ function draw(lines,{height=56,gap=2,light=false,noise=false}={}){
   }x+=w+gap;
  }});return image;
 }
+// Exhaustive oracle: score every eligible template and stable-sort the full
+// list, including each reference pool. Compare JS numbers without rounding.
+function exhaustiveMatches(candidate,templates){
+ function bits(value){
+  let count=0;
+  while(value){value&=value-1;count++;}
+  return count;
+ }
+ function similarity(a,b){
+  let overlap=0,nearA=0,nearB=0;
+  for(let i=0;i<a.rows.length;i++){
+   overlap+=bits(a.rows[i]&b.rows[i]);
+   nearA+=bits(a.rows[i]&b.wide[i]);
+   nearB+=bits(b.rows[i]&a.wide[i]);
+  }
+  const total=a.count+b.count;
+  return total ? .64*(2*overlap/total)+.36*((nearA+nearB)/total) : 0;
+ }
+ const ranked=[];
+ for(const t of templates){
+  if(!candidate?.count||!t.count)continue;
+  const aspect=Math.abs(Math.log(candidate.ratio/t.ratio));
+  if(aspect>.38)continue;
+  const coarse=similarity(candidate,t);
+  const fine=candidate.fine&&t.fine?similarity(candidate.fine,t.fine):coarse;
+  const nativeScore=Math.max(0,.7*coarse+.3*fine-.38*aspect);
+  let score=nativeScore;
+  if(t.references&&nativeScore>=.65){
+   const peers=exhaustiveMatches(candidate,t.references);
+   if(peers.length>=2)score=Math.max(score,Math.min(nativeScore+.06,(peers[0].score+peers[1].score)/2));
+  }
+  ranked.push({id:t.id,score,...(t.references?{nativeScore}:{})});
+ }
+ return ranked.sort((a,b)=>b.score-a.score).slice(0,5);
+}
+function checkRanking(templates){
+ assert.equal(templates.length,58);
+ const adapted=templates.map(t=>({...t,ratio:t.ratio*1.09,references:[t,t]}));
+ for(const candidate of templates){
+  for(const input of [candidate,{...candidate,fine:undefined}]){
+   for(const pool of [templates,adapted]){
+    assert.deepEqual(OCR.matchDescriptor(input,pool),exhaustiveMatches(input,pool),candidate.id);
+   }
+  }
+ }
+ const candidate=templates[0];
+ const tied=Array.from({length:8},(_,i)=>({...candidate,id:'tie-'+i,ratio:candidate.ratio*1.04}));
+ const boosted={...adapted[0],id:'late-reference'};
+ const pool=[...tied,boosted];
+ const expected=exhaustiveMatches(candidate,pool);
+ assert.deepEqual(expected.map(t=>t.id),[boosted.id,...tied.slice(0,4).map(t=>t.id)]);
+ assert.deepEqual(OCR.matchDescriptor(candidate,pool),expected);
+
+ // An ineligible upper bound must skip both expensive paths.
+ const weak={...candidate,ratio:candidate.ratio*Math.exp(.36),
+  get fine(){throw Error('Pruned fine score evaluated');},
+  references:{[Symbol.iterator](){throw Error('Pruned references evaluated');}}};
+ assert.deepEqual(OCR.matchDescriptor(candidate,[...tied,weak]),exhaustiveMatches(candidate,tied));
+}
 async function run(){
  const templates=OCR.prepareTemplates(masks);
+ checkRanking(templates);
  for(const mask of masks){const best=OCR.matchDescriptor(OCR.describe(mask),templates);assert.equal(best[0].id,mask.id);assert(best[0].score>.99);}
  console.log('PASS OCR: all 58 native templates match their own opaque IDs.');
  let total=0,correct=0;
  for(const opts of [{height:64,gap:4},{height:40,gap:1,light:true},{height:28,gap:0,noise:true}]){
-  const lines=[ids.slice(0,19),ids.slice(19,38),ids.slice(38)],result=await OCR.recognize(draw(lines,opts),masks);
+  const lines=[ids.slice(0,19),ids.slice(19,38),ids.slice(38)],events=[];
+  const result=await OCR.recognize(draw(lines,opts),masks,{},p=>events.push(p));
+  if(opts.height===28)assert.deepEqual(events.filter(p=>p.stage==='small-rows'),
+   lines.map((_,i)=>({done:i+1,total:lines.length,pass:2,stage:'small-rows'})));
   const got=result.lines.flatMap(l=>l.tokens.map(t=>t.id)),expected=lines.flat();
   const matches=got.filter((id,i)=>id===expected[i]).length;total+=expected.length;correct+=matches;
   console.log('OCR sample',opts,'glyphs',got.length,'correct IDs',matches+'/'+expected.length,'certain',result.lines.flatMap(l=>l.tokens).filter(t=>t.certain).length);

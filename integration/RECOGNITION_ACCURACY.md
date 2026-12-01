@@ -1,4 +1,20 @@
-# 识别验证记录 · 1.12.5
+# 识别验证记录 · 1.12.6
+
+## 1.12.6：巴别语长文精确提速、全阶段进度与真浏览器 CI 回归
+
+保持界面布局、确认门槛、91 张原始 PNG 与工作文件格式不变，本轮落地：
+- `src/ocr-engine.js` / `src/ocr-ui.js`：优化 `sampledRows` 与两阶段降序上界 `matchDescriptor`、打通 `rowCache` / `repeated-glyphs` 行缓存并改为 16 ms 时间片让渡；补全 `faded` 与 `vector` 阶段的逐行进度提示。
+- `src/text-format.js`：补充 26 个常见游戏／希腊神话离线断词专词（仅用于整理层空格建议，不改动识别结果与 `src/domain-terms.json`）。
+- `.github/workflows/ci.yml` / `scripts/run-browser-tests.cjs`：新增 CI 工作流与统一 20 套 Playwright 浏览器回归脚本，并在 `tests/public-release-scope.cjs` 纳入 `.github/workflows/` 安全审计。
+
+| 验证项目 | 升级前（1.12.5） | 升级后（1.12.6） | 变化 / 结论 |
+| --- | --- | --- | --- |
+| 巴别语 16 行 48px 合成长页（3次中位数） | 1,953 ms | 1,402 ms | **1.39× 加速（−28.2%）**，输出 `deepEqual` 一致 |
+| 巴别语 12 行 34px 小字长页（3次中位数） | 841 ms | 520 ms | **1.62× 加速（−38.2%）**，输出 `deepEqual` 一致 |
+| 全量 Node 套件（`npm test`） | 63/63 通过 | 63/63 通过 | 含 58 模板与参考模板 Top-5 精确等价及 6 阶段取消测试 |
+| 真实 Chrome 浏览器回归（`test:browser-all`） | 未全量运行 | **20/20 通过（155.86 s）** | 覆盖桌面 1400/1440px 与手机 390/320px，0 报错、0 溢出 |
+
+本轮已完成真实桌面／窄屏 Chrome Playwright 回归，但未做安卓真机实测；私人参考图与密文均未纳入仓库。
 
 ## 1.12.5：塞壬语精确内核加速、可选常驻Worker池与笔画接触二段恢复
 

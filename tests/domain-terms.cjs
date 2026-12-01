@@ -26,4 +26,17 @@ assert.equal(formatter.suggest({text:'mayherotinthepit',spans:[]},{punctuate:fal
 const text='Kroisosmayherest',spans=Array.from(text,(c,i)=>({glyph:'id-'+i,start:i,end:i+1,text:c}));
 const formatted=formatter.suggest({text,spans});
 assert.equal(formatted.text.replace(/[\s.,]/g,''),text);assert.deepEqual(formatted.spans.map(s=>s.glyph),spans.map(s=>s.glyph));
+const supplements='myrmidon myrmidons asphodel lethe katabasis anabasis starbound bloodbound soulbound oathbound worldbreaker godslayer titanborn stygian chthonic cocytus phlegethon acheron tartarean elysian promethean daedalian labrys mnestis triskelion hermesian'.split(' ');
+for(const [index,term] of supplements.entries()){
+ const word=index%2===0?term:term[0].toUpperCase()+term.slice(1);
+ const text='the'+word+'and',spans=Array.from(text,(c,i)=>({glyph:'opaque-'+i,text:c,start:i,end:i+1}));
+ const source={text,spans},before=structuredClone(source);
+ const suggested=formatter.suggest(source,{punctuate:false});
+ assert.equal(suggested.text,'the '+word+' and');
+ assert.deepEqual(suggested.spans,spans.map(s=>{
+  const shift=s.start<3?0:s.start<3+word.length?1:2;
+  return {...s,start:s.start+shift,end:s.end+shift};
+ }));
+ assert.deepEqual(source,before);
+}
 console.log('PASS imported terminology: safe JSON extraction, all seven books, names/multiword terms, marker/instruction exclusion, case/spans and optative punctuation.');

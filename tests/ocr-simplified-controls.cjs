@@ -49,7 +49,27 @@ function harness(useWorker){
  const OCR={...engine,prepareTemplates(templates,options){preparations.push(clone(options));return templates;},workerSource(){return 'test worker';},async recognize(image,templates,options){recognitions.push(clone(options));return clone(fixture);},binarize(image){return {width:image.width,height:image.height,data:new Uint8Array(image.width*image.height)};},bounds(mask,x,y,right,bottom){return {x,y,width:right-x,height:bottom-y};},describe(){return {};},matchDescriptor(){if(++matchCount===failAt)throw Error('synthetic matching failure');return [{id:'h',score:.8}];}};
  const context={console,document,Image,URL:{createObjectURL:()=> 'blob:fixture',revokeObjectURL(){}},Blob,Uint8Array,Uint8ClampedArray,setTimeout,clearTimeout,queueMicrotask,TextEncoder,AbortController,confirm:()=>true,navigator:{},matchMedia:()=>({matches:false}),BabelianOCR:OCR,BabelianOCRWork:Work,BabelianOCRCorrection:correction,BabelianTextFormat:TextFormat,BabelianTranslation:Translation,BabelianDeep:{deep:()=>({uniqueMasks:1,candidates:[{id:'h',score:.8,support:1,variantCount:1}]})}};
  context.window={addEventListener(type,fn){(windowEvents[type]??=[]).push(fn);},scrollBy(){}};
- if(useWorker)context.Worker=class{postMessage({options}){recognitions.push(clone(options));queueMicrotask(()=>this.onmessage({data:{result:clone(fixture)}}));}terminate(){}};
+ if(useWorker)context.Worker=class{
+  postMessage({options}){
+   recognitions.push(clone(options));
+   queueMicrotask(()=>{
+    for(const [event,label] of [
+     [{pass:1,stage:'baseline'},''],[{pass:1},''],
+     [{pass:2,stage:'threshold',passIndex:1,passTotal:1},'（多阈值细笔画复核）'],
+     [{pass:3,stage:'threshold',passIndex:2,passTotal:2},'（多阈值细笔画复核 2/2）'],
+     [{pass:2,stage:'small-rows'},'（小字号亚像素复核）'],[{pass:2},'（细笔画复核）'],
+     [{pass:4,stage:'repeated'},'（同页重复字形复核）'],[{pass:4},'（同页重复字形复核）'],
+     [{pass:5,stage:'faded'},'（淡化笔尾复核）'],[{pass:5},'（淡化笔尾复核）'],
+     [{pass:6,stage:'vector'},'（矢量辅助复核）'],[{pass:6},'（矢量辅助复核）']
+    ]){
+     this.onmessage({data:{progress:{...event,done:2,total:7}}});
+     assert.equal($('ocr-status').textContent,`正在按图形匹配${label}：2 / 7 行…`);
+    }
+    this.onmessage({data:{result:clone(fixture)}});
+   });
+  }
+  terminate(){}
+ };
  vm.createContext(context);vm.runInContext(source,context);
  const app=context.BabelianOCRUI.mount({glyphs:{h:{src:'data:h'},f:{src:'data:f'}},wordData:'the of and he her for',getMapping:()=>({h:'h',f:'f'}),editMapping:id=>edited.push(id),append:value=>appended.push(clone(value)),notify:value=>notifications.push(value)});
  const emitDocument=async(type,event={})=>{const e={target:document.activeElement,defaultPrevented:false,preventDefault(){this.defaultPrevented=true;},...event};for(const fn of documentEvents[type]||[])await fn(e);return e;};

@@ -300,7 +300,16 @@ globalThis.BabelianOCRUI={
     }))).catch(e=>{templatesPromise=null;throw e;});
     templates=await templatesPromise;if(prepare)prepared=OCR.prepareTemplates(templates,options());return templates;
   }
-  function progress(p){message(`正在按图形匹配${p.pass>1?'（细笔画复核）':''}：${p.done} / ${p.total} 行…`);}
+  function progress(p){
+    let label='';
+    if(p.stage==='threshold')label=`多阈值细笔画复核${p.passTotal>1?` ${p.passIndex}/${p.passTotal}`:''}`;
+    else if(p.stage==='small-rows')label='小字号亚像素复核';
+    else if(p.stage==='repeated'||p.pass===4)label='同页重复字形复核';
+    else if(p.stage==='faded'||p.pass===5)label='淡化笔尾复核';
+    else if(p.stage==='vector'||p.pass===6)label='矢量辅助复核';
+    else if(p.pass>1)label='细笔画复核';
+    message(`正在按图形匹配${label?`（${label}）`:''}：${p.done} / ${p.total} 行…`);
+  }
   async function recognize(){
     if(!source||busy)return;
     if(result&&!confirm('重新识别会替换本次结果和手动校正，继续吗？'))return;
