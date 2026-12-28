@@ -6,7 +6,30 @@ const output=process.env.SIREN_QA_DIR||path.join(__dirname,'qa');fs.mkdirSync(ou
  const browser=await chromium.launch({headless:true,...(process.env.BROWSER_EXECUTABLE?{executablePath:process.env.BROWSER_EXECUTABLE}:{})});
  try{for(const width of [1400,390]){
   const page=await browser.newPage({viewport:{width,height:1000}}),errors=[],requests=[];page.on('pageerror',e=>errors.push(String(e)));page.on('dialog',d=>d.accept());await page.route(/^https?:/,r=>{requests.push(r.request().url());return r.abort();});
-  await page.addInitScript(()=>{const NativeWorker=Worker;window.workerTrace=[];window.workerCount=0;window.lastWorkerResult=null;window.Worker=class extends NativeWorker{constructor(...args){super(...args);workerCount++;this.addEventListener('message',e=>{if(e.data.partial)workerTrace.push({index:e.data.partial.index,cached:e.data.partial.cached,group:e.data.partial.group});if(e.data.result)window.lastWorkerResult=e.data.result;});}};});
+  await page.addInitScript(()=>{
+   const NativeWorker=Worker;
+   window.workerTrace=[];window.workerCount=0;window.lastWorkerResult=null;
+   // A fast second group can finish while Playwright captures the first preview.
+   // Only on the scan we cancel, hold delivery of the real second result until
+   // its worker is terminated. Cover both parallel and serial worker messages.
+   const probe=window.cancelProbe={waiting:false,terminated:false};
+   window.Worker=class extends NativeWorker{
+    constructor(...args){
+     super(...args);workerCount++;
+     this.addEventListener('message',e=>{
+      const {partial,taskResult,result}=e.data;
+      if(!probe.terminated&&(taskResult?.slot===1||partial?.index===2||(this.held&&result))){
+       this.held=probe.waiting=true;
+       e.stopImmediatePropagation();
+       return;
+      }
+      if(partial)workerTrace.push({index:partial.index,cached:partial.cached,group:partial.group});
+      if(result)window.lastWorkerResult=result;
+     });
+    }
+    terminate(){super.terminate();if(this.held)probe.terminated=true;}
+   };
+  });
   await page.goto(pathToFileURL(process.env.BABELIAN_APP_FILE||path.resolve(__dirname,'../index.html')).href);await page.evaluate(()=>BABELIAN_APP.siren.ready);await page.locator('#language-open-siren-translate').click();
   const snapshot=()=>page.evaluate(()=>BABELIAN_APP.siren.snapshot());const stored=await page.evaluate(()=>JSON.stringify({...localStorage}));
   assert.deepEqual(await page.locator('#panel-siren button:visible').allTextContents(),['粘贴图片','选择图片']);assert(!(await page.locator('#siren-scan-preview').isVisible()));
@@ -17,10 +40,11 @@ const output=process.env.SIREN_QA_DIR||path.join(__dirname,'qa');fs.mkdirSync(ou
    return canvas.toDataURL();
   },{groups,assets:F.assets});
   const upload=async()=>{await page.locator('#siren-image-file').setInputFiles({name:'generated-pair.png',mimeType:'image/png',buffer:Buffer.from(png.split(',')[1],'base64')});await page.waitForFunction(()=>!document.getElementById('siren-auto-scan').disabled);};await upload();
-  await page.locator('#siren-auto-scan').click();await page.waitForFunction(()=>document.getElementById('siren-preview-groups').children.length===1,{},{timeout:180000});
+  await page.locator('#siren-auto-scan').click();await page.waitForFunction(()=>cancelProbe.waiting&&document.getElementById('siren-preview-groups').children.length===1,{},{timeout:180000});
   assert.equal((await snapshot()).groups.length,0,'Incremental preview must not mutate work');assert(await page.locator('#siren-scan-cancel').isVisible());assert(!(await page.locator('#siren-preview-keep').isVisible()));
   await page.screenshot({path:path.join(output,'progress-'+width+'.png'),fullPage:true});
   await page.locator('#siren-scan-cancel').click();assert.equal((await snapshot()).groups.length,0);assert(await page.locator('#siren-preview-keep').isVisible());
+  assert(await page.evaluate(()=>cancelProbe.terminated),'Cancel must terminate the worker with the outstanding second result');
   const firstRaw=await page.evaluate(()=>workerTrace[0].group);await page.locator('#siren-preview-keep').click();assert.equal((await snapshot()).groups.length,1);await page.locator('#siren-review-toggle').click();await page.locator('#siren-undo').click();assert.equal((await snapshot()).groups.length,0,'Keep completed is one undoable action');
   const start=Date.now();await page.locator('#siren-auto-scan').click();await page.waitForFunction(()=>BABELIAN_APP.siren.snapshot().groups.length===2&&!document.getElementById('siren-auto-scan').disabled,{},{timeout:180000});const resumedMs=Date.now()-start;
   const trace=await page.evaluate(()=>workerTrace);assert.deepEqual(trace.map(x=>[x.index,x.cached]),[[1,false],[1,true],[2,false]]);assert.deepEqual(trace[1].group,firstRaw);assert(!(await page.locator('#siren-scan-preview').isVisible()));
