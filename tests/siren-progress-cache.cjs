@@ -35,5 +35,28 @@ const json=v=>JSON.parse(JSON.stringify(v));
  const off=Scan.create({engineSource,WorkerClass:InlineWorker,cacheBytes:1}),start=stats.workers;await off.run(input());await off.run(input());assert.equal(stats.workers,start+2);assert.equal(off.cacheInfo().entries,0);
  const limited=Scan.create({engineSource,WorkerClass:InlineWorker});await assert.rejects(limited.run({...input(),limit:2}),/过多/);
  const deep=await limited.run({...input(),operation:'deep'});assert.deepEqual(json(deep),{candidates:[]});assert.deepEqual(json(await limited.run({...input(),operation:'deep'})),{candidates:[]});
+ // A long flat-colour page exceeds the raw key budget. Resume only identical
+ // pixels, including run boundaries and the last alpha byte of an offset view.
+ {
+  const page=input(),data=new Uint8ClampedArray(new ArrayBuffer(65544),4,65536).fill(255);
+  data.fill(0,400,800);page.image={width:128,height:128,data};
+  const large=Scan.create({engineSource,WorkerClass:InlineWorker,maxWorkers:1,cacheBytes:18000});
+  const original=structuredClone(page),events=[];
+  await assert.rejects(large.run(page,{onGroup:()=>large.cancel()}),/已取消/);
+  const detects=stats.detect,fits=stats.fit;
+  const result=await large.run(original,{onGroup:e=>events.push(e.cached)});
+  assert.deepEqual(events,[true,false,false]);assert.equal(stats.detect,detects);assert.equal(stats.fit,fits+2);
+  assert.deepEqual(json(result),json(rest));assert.deepEqual(page,original);
+  for(const edit of [()=>data.fill(0,396,400),()=>data.fill(7,396,800),()=>data[data.length-1]--,()=>page.templates.base.data[2]++,()=>page.limit--]){
+   edit();const before=stats.detect;await large.run(page);
+   assert.equal(stats.detect,before+1,'Different pixels, templates or options must not resume');
+   const info=large.cacheInfo();assert(info.bytes<=info.maxBytes&&info.entries<=3);
+  }
+  large.clearCache();assert.equal(large.cacheInfo().bytes,0);
+  for(let i=0;i<data.length;i+=4)data[i]=i&4;
+  const before=stats.detect;await large.run(page);await large.run(page);
+  assert.equal(stats.detect,before+2,'Incompressible pages fall back to normal detection');
+  assert.equal(large.cacheInfo().entries,0);
+ }
  console.log('PASS progressive worker/cache: ordered full-coordinate events, unchanged final results and inputs, copy isolation, exact pixel/template/options invalidation, ImageData, cancellation/resume, bounded memory/LRU, opt-out and deep/error paths.');
 })().catch(e=>{console.error(e);process.exitCode=1;});

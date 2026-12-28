@@ -124,9 +124,34 @@
       bytes+=description.length*2;metaBytes+=description.length*2;if(bytes>budget)return null;return {description,parts,bytes,metaBytes};
     }catch(_){return null;}
   }
+  // Large flat-colour pages can exceed the budget before the first group.
+  // Store each run's full RGBA word and exclusive end, never a sampled digest.
+  function rgbaRuns(data,budget){
+    const pixels=new Uint32Array(data.buffer,data.byteOffset,data.length/4),n=pixels.length;
+    const maxRuns=Math.min(budget,data.byteLength-1)/8;
+    if(maxRuns<1||n>0xffffffff)return null;
+    let count=1;
+    for(let i=1;i<n;i++)if(pixels[i]!==pixels[i-1]&&++count>maxRuns)return null;
+    const runs=new Uint32Array(count*2);
+    for(let i=0,at=0;i<n;){
+      const pixel=pixels[i++];
+      while(i<n&&pixels[i]===pixel)i++;
+      runs[at++]=pixel;runs[at++]=i;
+    }
+    return runs;
+  }
   function cacheKey(payload,budget,pool){
     const image=payload?.image;if(!image)return null;
-    return exactKey({...payload,image:{width:image.width,height:image.height,data:image.data}},budget,pool);
+    const {width,height,data}=image;
+    const key=exactKey({...payload,image:{width,height,data}},budget,pool);
+    if(key||payload.operation!=='detect')return key;
+    try{
+      if(!ArrayBuffer.isView(data)||data.constructor.name!=='Uint8ClampedArray'||data.byteOffset%4
+        ||data.byteLength!==width*height*4||Object.prototype.toString.call(data.buffer)!=='[object ArrayBuffer]')return null;
+      const runs=rgbaRuns(data,budget);
+      // A distinct key shape prevents collisions with raw typed arrays.
+      return runs&&exactKey(['rgba-runs',{...payload,image:{width,height,data:runs}}],budget,pool);
+    }catch(_){return null;}
   }
   function sameKey(a,b){return a.description===b.description&&a.parts.length===b.parts.length&&a.parts.every((p,n)=>equalBytes(p.bytes,b.parts[n].bytes));}
   function clone(v){if(v===null||typeof v!=='object')return v;if(ArrayBuffer.isView(v))return v.slice();if(Array.isArray(v))return v.map(clone);return Object.fromEntries(Object.entries(v).map(([k,value])=>[k,clone(value)]));}

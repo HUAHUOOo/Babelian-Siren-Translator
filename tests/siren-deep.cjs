@@ -79,4 +79,40 @@ messages.length=0;
 self.onmessage({data:{templates,image,operation:'deep',base,region:{...region,width:0}}});
 assert.equal(typeof messages.at(-1).error,'string');assert(!messages.at(-1).result);
 assert.equal(JSON.stringify(base),beforeBase);assert.equal(JSON.stringify(region),beforeRegion);
+
+// The true centre is inside the selection, but the nearest regular seed
+// faces more than 60 degrees away. Moving the box cannot rotate the ink.
+{
+ const pivot={cx:300.25,cy:299.625,size:420,rotation:13};
+ const bare={width:600,height:600,ink:new Float32Array(600*600)};
+ draw(bare,templates.base,{x:pivot.cx,y:pivot.cy,size:pivot.size,rotation:pivot.rotation});
+ const baseOnly=engine.binarize(rgba(bare));
+ for(const [ux,uy,rotation] of [[1,0,-90],[0,1,0],[-1,0,90],[0,-1,-180]]){
+  const target={x:pivot.cx+.25*ux,y:pivot.cy+.25*uy,size:pivot.size*.38,rotation};
+  const source={...bare,ink:bare.ink.slice()};
+  draw(source,templates.letters.H,target);
+  const image=rgba(source),pixels=engine.binarize(image);
+  const box=(along,across)=>({x:pivot.cx+along*ux-across*uy-1.2,y:pivot.cy+along*uy+across*ux-1.2,width:2.4,height:2.4});
+  const shifted=box(-.9,.6),result=engine.deepRegion(pixels,pivot,shifted);
+  const centered=engine.deepRegion(pixels,pivot,box(0,0));
+  for(const found of [result,centered]){
+   audit(found,pivot);
+   const best=found.candidates[0];
+   assert.equal(best?.letter,'H');assert(best.passesCoverage);
+   assert(Math.hypot(best.x-target.x,best.y-target.y)<.5);
+  }
+  const error=found=>Math.abs(normalize(found.candidates[0].rotation-rotation));
+  assert(error(result)<1&&error(result)<=error(centered)+1e-7);
+  // Stopping at the pivot excludes the glyph. A bare base has no
+  // independent letter ink even when the missing direction is searched.
+  assert.deepEqual(engine.deepRegion(pixels,pivot,box(-1.2,.6)).candidates,[]);
+  assert.deepEqual(engine.deepRegion(baseOnly,pivot,shifted).candidates,[]);
+  if(ux===1){
+   assert.deepEqual(engine.deepRegion(pixels,pivot,shifted,{coarsePruning:false}),result);
+   messages.length=0;
+   self.onmessage({data:{templates,image,operation:'deep',base:pivot,region:shifted}});
+   assert.deepEqual(messages.at(-1).result,result);
+  }
+ }
+}
 console.log('PASS Siren deep region: synthetic pixel candidates, centre ROI/context, fixed geometry, translation, immutable inputs, validation/cancellation, real worker transport.');

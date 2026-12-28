@@ -71,6 +71,66 @@ async function run(){
   const clean=await OCR.recognize(draw([sequence],{height,gap:4}),masks);
   assert.deepEqual(clean.lines[0].tokens.map(t=>t.id),sequence);assert(!clean.lines[0].segmentation);
  }
+ // A fused pair, a plateau with two plausible edges, and an already confirmed
+ // neighbour. Only the disputed boxes may change, and all new cuts need review.
+ for(const [ids,h,gap] of [[['a','e'],54,-6],[['E','q'],46,-7],[['E','K','E'],56,-6]]){
+  const sample=connected(ids,h,gap),pixels=Buffer.from(sample.data),auto=await OCR.recognize(sample,masks);
+  const fixed=await OCR.recognize(sample,masks,{threshold:auto.threshold,polarity:auto.polarity});
+  const tokens=auto.lines[0].tokens,original=fixed.lines[0].tokens;
+  assert.equal(auto.lines[0].segmentation.method,'bridge-cuts');
+  assert.deepEqual(tokens.map(t=>t.id),ids);
+  assert.notDeepEqual(original.map(t=>t.id),ids);
+  assert.deepEqual(tokens.filter(t=>t.certain),original.filter(t=>t.certain));
+  assert.equal(tokens.filter(t=>t.certain).length,ids.length-2);
+  const opaque=await OCR.recognize(sample,masks.map(m=>({...m,id:replacement.get(m.id)})));
+  const expected=summary(auto);for(const t of expected[0].tokens)t.id=replacement.get(t.id);
+  assert.deepEqual(summary(opaque),expected);
+  assert.deepEqual(Buffer.from(sample.data),pixels);
+ }
+ // Interleaved tips share columns, but the strokes are still disconnected.
+ // Keep both native rectangles and the original score of the pending choice.
+ for(const ids of [['S','U'],['Z','R']]){
+  const sample=connected(ids,56,-12),pixels=Buffer.from(sample.data);
+  const auto=await OCR.recognize(sample,masks),[left,right]=auto.lines[0].tokens;
+  const fixed=await OCR.recognize(sample,masks,{threshold:auto.threshold,polarity:auto.polarity});
+  const [old,anchor]=fixed.lines[0].tokens,choice=old.candidates.find(c=>c.id===ids[0]);
+  assert.notEqual(old.id,ids[0]);assert(choice&&choice.score<old.score);
+  assert.deepEqual(left,{...old,id:choice.id,score:choice.score,certain:false,candidates:[choice,...old.candidates.filter(c=>c!==choice)]});
+  assert.equal(right.id,ids[1]);assert.deepEqual(right.box,anchor.box);assert.deepEqual(right.candidates,anchor.candidates);
+  const inverse={...sample,data:sample.data.map((v,i)=>i%4===3?v:255-v)};
+  const other=await OCR.recognize(inverse,masks.map(m=>({...m,id:replacement.get(m.id)})));
+  assert.deepEqual(other.lines[0].tokens.map(t=>[t.id,t.certain]),[left,right].map(t=>[replacement.get(t.id),t.certain]));
+  assert.deepEqual(Buffer.from(sample.data),pixels);
+ }
+ // Join the tips with one ink column, or introduce an exactly tied rival.
+ // Neither case supplies independent evidence to reorder the native list.
+ const pair=connected(['S','U'],56,-12),joined={...pair,data:pair.data.slice()};
+ for(let y=19;y<=39;y++){const at=4*(y*pair.width+82);joined.data.fill(35,at,at+3);}
+ const twins=[...masks,{...masks.find(m=>m.id==='S'),id:'twin'}];
+ for(const [sample,pool] of [[joined,masks],[pair,twins]]){
+  const auto=await OCR.recognize(sample,pool),fixed=await OCR.recognize(sample,pool,{threshold:auto.threshold,polarity:auto.polarity});
+  assert.equal(auto.lines[0].tokens[0].id,'P');
+  assert.deepEqual(auto.lines[0].tokens[0].candidates,fixed.lines[0].tokens[0].candidates);
+ }
+ // Elongate a low-ink interior column without cutting any stroke. The weak
+ // single-box match must survive even though there are many possible seams.
+ for(const id of ['I','M']){
+  const source=connected([id],56,0),mask=OCR.binarize(source,{threshold:139}),b=OCR.bounds(mask);
+  let seam,least=Infinity;
+  for(let x=b.x+Math.floor(b.width*.35);x<=b.x+Math.ceil(b.width*.65);x++){
+   let ink=0;for(let y=b.y;y<b.y+b.height;y++)ink+=mask.data[y*mask.width+x];
+   if(ink&&ink<least){least=ink;seam=x;}
+  }
+  assert(Number.isInteger(seam));
+  const width=source.width+11,data=new Uint8Array(width*source.height*4);
+  for(let y=0;y<source.height;y++)for(let x=0;x<width;x++){
+   const at=4*(y*source.width+(x<=seam?x:Math.max(seam,x-11)));
+   data.set(source.data.subarray(at,at+4),4*(y*width+x));
+  }
+  const whole=await OCR.recognize({width,height:source.height,data},masks);
+  assert.deepEqual(whole.lines.flatMap(l=>l.tokens.map(t=>t.id)),[id]);
+  assert(!whole.lines[0].tokens[0].certain);
+ }
  let cancel=false;await assert.rejects(OCR.recognize(image,masks,{cancelled:()=>cancel},()=>{cancel=true;}),/取消/);
  console.log('PASS touching-glyph refinement: small/large connected strokes, image-only boundaries, opaque-ID invariance, original pixels, conservative confirmation, coarse opt-out, manual threshold, clean-size regression, cancellation.');
 }

@@ -81,6 +81,21 @@ function checkRanking(templates){
   get fine(){throw Error('Pruned fine score evaluated');},
   references:{[Symbol.iterator](){throw Error('Pruned references evaluated');}}};
  assert.deepEqual(OCR.matchDescriptor(candidate,[...tied,weak]),exhaustiveMatches(candidate,tied));
+
+ // Earlier cuts must keep their own scores after shorter and longer rankings.
+ // Exercise tied slots, mixed reference support and both sides of the sort cutoff.
+ const mask=OCR.binarize(draw([[0,8,3,12,16,13].map(i=>templates[i].id)],{height:44,gap:1}));
+ for(const size of [64,65]){
+  const pool=templates.map((t,i)=>i%2?t:{...t,references:[t,t]});
+  while(pool.length<size)pool.push({...pool[2],id:'copy-'+pool.length});
+  const cache=new Map();
+  OCR.recognizeLine(mask,OCR.bounds(mask),pool,'components',cache);
+  assert(new Set([...cache.values()].map(list=>list.length)).size>1);
+  for(const [key,list] of cache){
+   const [x,y,width,height]=key.split(',').map(Number);
+   assert.deepEqual(list,exhaustiveMatches(OCR.describe(mask,{x,y,width,height}),pool),key);
+  }
+ }
 }
 async function run(){
  const templates=OCR.prepareTemplates(masks);

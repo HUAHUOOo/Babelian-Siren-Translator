@@ -1,6 +1,43 @@
 /* Generic, generated shape tests. No extracted fonts or story passages. */
 const assert=require('node:assert/strict'),vm=require('node:vm');
 const OCR=require('../src/ocr-engine.js'),{masks,draw}=require('./ocr.cjs');
+// Scan every pixel independently of the row shortcuts in OCR.bounds.
+// Keep raw flat indices and unit steps, even for overhanging or fractional windows.
+function scanBounds({data,width,height},x0=0,y0=0,x1=width,y1=height){
+ let left=x1,top=y1,right=-1,bottom=-1;
+ for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){
+  if(!data[y*width+x])continue;
+  left=Math.min(left,x);right=Math.max(right,x);
+  top=Math.min(top,y);bottom=Math.max(bottom,y);
+ }
+ return right<left?null:{x:left,y:top,width:right-left+1,height:bottom-top+1};
+}
+function checkBounds(){
+ let checked=0;
+ function check(mask,label,...region){
+  const expected=scanBounds(mask,...region);
+  assert.deepEqual(OCR.bounds(mask,...region),expected,`bounds ${label} [${region}]`);
+  checked++;
+ }
+ // Every binary 3x3 mask and every nonempty integer subrectangle.
+ const spans=[[0,1],[0,2],[0,3],[1,2],[1,3],[2,3]];
+ for(let bits=0;bits<512;bits++){
+  const mask={width:3,height:3,data:Uint8Array.from({length:9},(_,i)=>(bits>>i)&1)};
+  for(const [x0,x1] of spans)for(const [y0,y1] of spans)check(mask,`bits=${bits}`,x0,y0,x1,y1);
+ }
+ // Default limits on empty, one-pixel, single-row and single-column masks.
+ for(const rows of [['0'],['1'],['0000'],['1001'],['0','1','0','1']]){
+  check({width:rows[0].length,height:rows.length,data:Uint8Array.from(rows.join(''),Number)},rows);
+ }
+ // The last stroke extends the bottom without moving either horizontal edge.
+ const edges={width:4,height:3,data:Uint8Array.of(255,0,0,1, 0,0,0,0, 0,0,1,0)};
+ for(const region of [
+  [],[1,0],[0,1,4],[2,0,2,1],[0,1,4,0],
+  [-1,1,2,2],[3,-1,6,4],[0,0,3.5,1],[.5,0,4,1],[0,.5,4,2.5],[.5,.125,4,1]
+ ])check(edges,'edges',...region);
+ for(const mask of masks)check(mask,mask.id);
+ console.log(`PASS OCR bounds: ${checked} exact comparisons with a full pixel scan.`);
+}
 function legacyDescriptor(mask,box=OCR.bounds(mask),detail=true){
  if(!box)return null;
  function sample(size){
@@ -28,6 +65,18 @@ function pack(id,mask,height){
  return {id,targetHeight:height,ratio:d.ratio,...json(d),fine:json(d.fine)};
 }
 async function run(){
+ checkBounds();
+ // Exercise all 16 possible four-sample votes, including both halves of a
+ // 64-bit row. A single source row also tests non-binary ink and row reuse.
+ for(const size of [32,64])for(const height of [1,2*size]){
+  const width=2*size,data=new Uint8Array(width*height);
+  for(let y=0;y<height;y++)for(let x=0;x<width;x++){
+   const pattern=((x>>1)+(y>>1))&15,bit=(y&1)*2+(x&1);
+   data[y*width+x]=((pattern>>bit)&1)*(height===1?255:1);
+  }
+  const mask={width,height,data},box={x:0,y:0,width,height};
+  assert.deepEqual(OCR.describe(mask,box),legacyDescriptor(mask,box),'Packed votes '+size+' / '+height);
+ }
  let checked=0;
  for(const mask of masks)for(const detail of [true,false]){
   const b=OCR.bounds(mask);

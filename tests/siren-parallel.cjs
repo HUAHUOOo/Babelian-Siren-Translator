@@ -157,6 +157,34 @@ ${code}`;
     limited.dispose();assert.equal(stats.alive,0);
   }
 
+  // A failed transfer can retry by copy. A failed worker must reject and
+  // drain the pool. Cancelling from progress must stop further callbacks.
+  {
+    const stats={spawned:0,alive:0,detect:0,fit:0};
+    let copies=0,fail=false;
+    class FaultWorker extends makeWorkerClass(stats){
+      postMessage(payload,transfers){
+        if(transfers?.length){copies++;throw Error('transfer refused');}
+        if(fail&&payload.phase==='fit'){queueMicrotask(()=>this.onerror());return;}
+        super.postMessage(payload);
+      }
+    }
+    const progress=[],events=[];
+    let stop=false;
+    const scan=Scan.create({engineSource,WorkerClass:FaultWorker,maxWorkers:4,reuseWorkers:true,cacheBytes:0,
+      onProgress:p=>{progress.push(p);if(stop)scan.cancel();}});
+    const run=()=>scan.run(input(),{onGroup:e=>events.push(e)});
+    assert.deepEqual(json(await run()),json(seqOut));assert.equal(copies,5);
+    assert.deepEqual(json(events),json(seqEvents));
+    assert.deepEqual(progress.map(p=>p.progress),[0,1/6,2/6,3/6,4/6,5/6]);
+    assert(progress.every(p=>p.stage==='group'&&p.parallel===4&&p.count===6));
+    fail=true;await assert.rejects(run(),/本机识别进程失败/);assert.equal(stats.alive,0);
+    fail=false;stop=true;progress.length=0;events.length=0;
+    await assert.rejects(run(),/已取消/);assert.equal(stats.alive,0);
+    assert.equal(progress.length,1);assert.equal(events.length,0);
+    await assert.rejects(Scan.create({engineSource,WorkerClass:null}).run(input()),/Web Worker/);
+    await assert.rejects(Scan.create({engineSource,WorkerClass:makeWorkerClass(stats,{failAfter:0})}).run(input()),/无法启动/);
+  }
   // 5. Real multi-thread SirenRecognition equivalence on a synthetic 2-group image.
   const g1=C.fromText('AB').groups[0],g2=C.fromText('CD').groups[0];
   assert(F.geometry.arrange(g1));assert(F.geometry.arrange(g2));

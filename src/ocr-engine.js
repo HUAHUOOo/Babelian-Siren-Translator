@@ -16,10 +16,28 @@
     const now=Date.now();
     if(force||now-lastYield>=16){await new Promise(resolve=>setTimeout(resolve,0));lastYield=Date.now();}
   }
-  function pop(n){n-=(n>>>1)&0x55555555;n=(n&0x33333333)+((n>>>2)&0x33333333);return (((n+(n>>>4))&0x0f0f0f0f)*0x01010101)>>>24;}
+  // Each 32-bit word is two independent 16-bit population counts.
+  const BIT_COUNTS=new Uint8Array(1<<16);
+  for(let i=1;i<BIT_COUNTS.length;i++)BIT_COUNTS[i]=BIT_COUNTS[i>>>1]+(i&1);
+  function pop(n){return BIT_COUNTS[n&0xffff]+BIT_COUNTS[n>>>16];}
   function bounds(m,x0=0,y0=0,x1=m.width,y1=m.height){
     let left=x1,top=y1,right=-1,bottom=-1;
-    for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++)if(m.data[y*m.width+x]){left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);}
+    const {data,width}=m;
+    const integral=Number.isSafeInteger(x0)&&Number.isSafeInteger(x1);
+    // Only the first and last ink in a row can extend its horizontal bounds.
+    // Once the right edge is known, never search to its left for a new one.
+    for(let y=y0;y<y1;y++){
+      const offset=y*width;
+      if(!integral){
+        for(let x=x0;x<x1;x++)if(data[offset+x]){left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);}
+        continue;
+      }
+      let x=x0;
+      while(x<x1&&!data[offset+x])x++;
+      if(x>=x1)continue;
+      left=Math.min(left,x);top=Math.min(top,y);bottom=Math.max(bottom,y);
+      for(let end=x1-1;end>right;end--)if(data[offset+end]){right=end;break;}
+    }
     return right<left?null:{x:left,y:top,width:right-left+1,height:bottom-top+1};
   }
   function grayImage(image){
@@ -63,9 +81,9 @@
   // Precompute coordinates, not pixels. Keep the four subpixel samples and
   // >=2 vote bit-for-bit identical at both descriptor resolutions. Avoid a
   // global descriptor cache: correction masks may change in place.
-  function sampledRows(mask,box,size){
+  function sampledRows(mask,box,size,rows=new Uint32Array(size*(size>>>5))){
     const mw=mask.width,mw1=mw-1,mh1=mask.height-1,md=mask.data,bx=box.x,by=box.y,bw=box.width,bh=box.height;
-    const stride=size>>>5,rows=new Uint32Array(size*stride),xs0=SAMPLED_XS0,xs1=SAMPLED_XS1;
+    const stride=size>>>5,xs0=SAMPLED_XS0,xs1=SAMPLED_XS1;
     let count=0;
     for(let x=0;x<size;x++){
       const a=Math.floor(bx+(x+.25)*bw/size),b=Math.floor(bx+(x+.75)*bw/size);
@@ -81,12 +99,13 @@
       }
       prevY0=y0;prevY1=y1;
       let lo=0,hi=0;
+      // Pack each vote directly. A repeated source row needs just one ink sample.
       if(y0===y1){
-        for(let x=0;x<32;x++)if(md[y0+xs0[x]]|md[y0+xs1[x]])lo|=1<<x;
-        if(stride===2)for(let x=0;x<32;x++)if(md[y0+xs0[x+32]]|md[y0+xs1[x+32]])hi|=1<<x;
+        for(let x=0;x<32;x++)lo|=((md[y0+xs0[x]]|md[y0+xs1[x]])!==0)<<x;
+        if(stride===2)for(let x=0;x<32;x++)hi|=((md[y0+xs0[x+32]]|md[y0+xs1[x+32]])!==0)<<x;
       }else{
-        for(let x=0;x<32;x++)if(md[y0+xs0[x]]+md[y0+xs1[x]]+md[y1+xs0[x]]+md[y1+xs1[x]]>=2)lo|=1<<x;
-        if(stride===2)for(let x=0;x<32;x++)if(md[y0+xs0[x+32]]+md[y0+xs1[x+32]]+md[y1+xs0[x+32]]+md[y1+xs1[x+32]]>=2)hi|=1<<x;
+        for(let x=0;x<32;x++)lo|=(md[y0+xs0[x]]+md[y0+xs1[x]]+md[y1+xs0[x]]+md[y1+xs1[x]]>=2)<<x;
+        if(stride===2)for(let x=0;x<32;x++)hi|=(md[y0+xs0[x+32]]+md[y0+xs1[x+32]]+md[y1+xs0[x+32]]+md[y1+xs1[x+32]]>=2)<<x;
       }
       prevLo=lo>>>0;prevHi=hi>>>0;
       if(stride===1){rows[y]=prevLo;prevCnt=pop(prevLo);}
@@ -95,8 +114,8 @@
     }
     return {rows,count};
   }
-  function fineDescriptor(mask,box){
-    const size=64,{rows,count}=sampledRows(mask,box,size),wide=new Uint32Array(size*2);
+  function fineDescriptor(mask,box,scratch){
+    const size=64,{rows,count}=sampledRows(mask,box,size,scratch?.fineRows),wide=scratch?.fineWide||new Uint32Array(size*2);
     for(let y=0;y<size;y++){
       const left=rows[y*2]|(rows[(y-1)*2]||0)|(rows[(y+1)*2]||0),right=rows[y*2+1]|(rows[(y-1)*2+1]||0)|(rows[(y+1)*2+1]||0);
       wide[y*2]=left|(left<<1)|(left>>>1)|(right<<31);
@@ -106,25 +125,35 @@
   }
   function fineScore(a,b){
     let overlap=0,near1=0,near2=0;
-    for(let i=0;i<a.rows.length;i++){overlap+=pop(a.rows[i]&b.rows[i]);near1+=pop(a.rows[i]&b.wide[i]);near2+=pop(b.rows[i]&a.wide[i]);}
+    const ar=a.rows,br=b.rows,aw=a.wide,bw=b.wide;
+    for(let i=0;i<ar.length;i++){
+      const x=ar[i],y=br[i],same=x&y,ab=x&bw[i],ba=y&aw[i];
+      overlap+=pop(same);near1+=pop(ab);near2+=pop(ba);
+    }
     const total=a.count+b.count;
     return total ? .64*(2*overlap/total)+.36*((near1+near2)/total) : 0;
   }
   function describe(mask,box=bounds(mask),detail=true){
+    return describeBox(mask,box,detail);
+  }
+  function describeBox(mask,box,detail,scratch){
     if(!box)return null;
-    const {rows,count}=sampledRows(mask,box,SIZE),wide=new Uint32Array(SIZE);
+    const {rows,count}=sampledRows(mask,box,SIZE,scratch?.rows),wide=scratch?.wide||new Uint32Array(SIZE);
     for(let y=0;y<SIZE;y++){
       let r=rows[y]|(rows[y-1]||0)|(rows[y+1]||0);wide[y]=r|(r<<1)|(r>>>1);
     }
-    return {rows,wide,count,ratio:box.width/box.height,...(detail?{fine:fineDescriptor(mask,box)}:{})};
+    return {rows,wide,count,ratio:box.width/box.height,...(detail?{fine:fineDescriptor(mask,box,scratch)}:{})};
   }
   function prepareTemplates(items,options={}){
     return items.map(item=>({id:item.id,...describe(item,undefined,options.detail!==false)}));
   }
   function matchDescriptor(candidate,templates){
+    return rankDescriptor(candidate,templates,[]);
+  }
+  function rankDescriptor(candidate,templates,shortlist){
     if(!candidate?.count)return [];
     const cRows=candidate.rows,cWide=candidate.wide,cCount=candidate.count,cRatio=candidate.ratio,cFine=candidate.fine;
-    const shortlist=[];
+    let length=0;
     for(let idx=0;idx<templates.length;idx++){
       const t=templates[idx];
       if(!t.count)continue;
@@ -139,11 +168,22 @@
       // and only when the native score reaches the reference gate.
       const maxNative=Math.max(0,.7*coarse+.3-.38*aspect);
       const maxScore=t.references&&maxNative>=.65?maxNative+.06:maxNative;
-      shortlist.push({t,idx,coarse,aspect,maxScore});
+      // Reuse the inactive suffix from the previous box. Insert after equal
+      // bounds to keep template order in the small native and reference pools.
+      const item=shortlist[length]||{score:0,nativeScore:0};
+      item.t=t;item.idx=idx;item.coarse=coarse;item.aspect=aspect;item.maxScore=maxScore;
+      let at=length++;
+      if(templates.length<=64){
+        while(at>0&&shortlist[at-1].maxScore<maxScore){shortlist[at]=shortlist[at-1];at--;}
+      }
+      shortlist[at]=item;
     }
-    shortlist.sort((a,b)=>b.maxScore-a.maxScore||a.idx-b.idx);
+    if(templates.length>64){
+      shortlist.length=length;
+      shortlist.sort((a,b)=>b.maxScore-a.maxScore||a.idx-b.idx);
+    }
     const top=[];
-    for(let k=0;k<shortlist.length;k++){
+    for(let k=0;k<length;k++){
       const item=shortlist[k];
       if(top.length===5&&item.maxScore<top[4].score-1e-12)break;
       const t=item.t;
@@ -158,11 +198,13 @@
       let at=top.length;
       while(at>0&&(score>top[at-1].score||score===top[at-1].score&&item.idx<top[at-1].idx))at--;
       if(at<5){
-        if(top.length===5)top.pop();
-        top.splice(at,0,{id:t.id,score,idx:item.idx,...(t.references?{nativeScore}:{})});
+        item.score=score;item.nativeScore=nativeScore;
+        for(let i=Math.min(4,top.length);i>at;i--)top[i]=top[i-1];
+        top[at]=item;
       }
     }
-    return top.map(({idx,...rest})=>rest);
+    // Only detached results may escape to the cut cache or caller.
+    return top.map(({t,score,nativeScore})=>t.references?{id:t.id,score,nativeScore}:{id:t.id,score});
   }
   function rowBands(mask,oneLine=false,templates=[]){
     const box=bounds(mask);if(!box)return [];
@@ -213,6 +255,30 @@
       if(cols[i]){if(start<0)start=i;}
       else if(start>=0){atoms.push({start:box.x+start,end:box.x+i});start=-1;}
     }
+    // For a short disputed span, offer both ends of a flat valley. A thin
+    // bridge has few shared rows. Strokes that exchange rows at a seam can
+    // hide a boundary even when both columns contain plenty of ink.
+    if(touching==='bridge-cuts'){
+      const out=[];
+      for(const a of atoms){
+        let from=a.start;
+        for(let x=a.start+1;x<a.end;x++){
+          const i=x-box.x,left=cols[i-1],right=cols[i];
+          const valley=left<right&&left<=cols[i-2]&&left<=box.height*.25||
+            right<left&&right<=cols[i+1]&&right<=box.height*.25;
+          let shared=0;
+          for(let y=box.y;y<box.y+box.height;y++){
+            const p=y*mask.width+x;
+            shared+=mask.data[p-1]&mask.data[p];
+          }
+          if(valley||shared<=box.height*.05||Math.min(left,right)-shared>=box.height*.1){
+            out.push({start:from,end:x});from=x;
+          }
+        }
+        out.push({start:from,end:a.end});
+      }
+      return out;
+    }
     // A scan may have touching glyphs. Weak column valleys provide extra cut sites.
     const split=[];
     for(const a of atoms){
@@ -251,7 +317,7 @@
     }
     return out;
   }
-  function componentCuts(mask,box){
+  function componentCuts(mask,box,visit){
     const {width,height}=box,seen=new Uint8Array(width*height),qx=new Int32Array(width*height),qy=new Int32Array(width*height),cuts=new Set();
     const mw=mask.width,md=mask.data,bx=box.x,by=box.y;
     for(let sy=0;sy<height;sy++){
@@ -272,23 +338,34 @@
             }
           }
         }
-        if(tail>=3&&bottom-top+1>=Math.max(3,height*.12)){cuts.add(bx+left);cuts.add(bx+right+1);}
+        if(visit)visit(left,right,qx,qy,tail);
+        else if(tail>=3&&bottom-top+1>=Math.max(3,height*.12)){cuts.add(bx+left);cuts.add(bx+right+1);}
       }
     }
     return [...cuts].sort((a,b)=>a-b);
   }
   function recognizeLine(mask,box,templates,touching=false,matchCache=null){
-    const atoms=atomsFor(mask,box,touching),n=atoms.length;
+    const atoms=atomsFor(mask,box,touching),span=touching==='reference-grid'?Math.ceil(box.height*1.9/(box.height>48?2:1)):touching==='components'||touching==='union-components'?28:14;
+    return matchAtoms(mask,box,templates,atoms,span,matchCache);
+  }
+  function matchAtoms(mask,box,templates,atoms,span,matchCache){
+    const n=atoms.length;
     if(n>1400)throw Error('单行内容过多，请分段框选。');
     let minRatio=Infinity,maxRatio=0;
     for(let k=0;k<templates.length;k++){const t=templates[k];if(t.count){if(t.ratio<minRatio)minRatio=t.ratio;if(t.ratio>maxRatio)maxRatio=t.ratio;}}
     const loRatio=minRatio*Math.exp(-.381),hiRatio=maxRatio*Math.exp(.381);
+    // Matching consumes the descriptor synchronously. Only ranked scores
+    // escape this cut search, so each box can overwrite the same four arrays.
+    const scratch={rows:new Uint32Array(SIZE),wide:new Uint32Array(SIZE),
+      fineRows:new Uint32Array(128),fineWide:new Uint32Array(128)};
+    const shortlist=[];
+    const rank=box=>rankDescriptor(describeBox(mask,box,true,scratch),templates,shortlist);
     const atomBoxes=atoms.map(a=>bounds(mask,a.start,box.y,a.end,box.y+box.height));
     const costs=new Float64Array(n+1).fill(Infinity),back=Array(n+1),edges=[];costs[0]=0;
     for(let i=0;i<n;i++){
       if(!Number.isFinite(costs[i]))continue;
       let bLeft=Infinity,bTop=Infinity,bRight=-1,bBottom=-1;
-      for(let j=i;j<Math.min(n,i+(touching==='reference-grid'?Math.ceil(box.height*1.9/(box.height>48?2:1)):touching==='components'||touching==='union-components'?28:14));j++){
+      for(let j=i;j<Math.min(n,i+span);j++){
         if(j>i&&atoms[j].start-atoms[j-1].end>box.height*.4)break;
         const ab=atomBoxes[j];
         if(ab){
@@ -315,8 +392,8 @@
           if(matchCache){
             const key=candidateBox.x+','+candidateBox.y+','+candidateBox.width+','+candidateBox.height;
             candidates=matchCache.get(key);
-            if(!candidates){candidates=matchDescriptor(describe(mask,candidateBox),templates);matchCache.set(key,candidates);}
-          }else candidates=matchDescriptor(describe(mask,candidateBox),templates);
+            if(!candidates){candidates=rank(candidateBox);matchCache.set(key,candidates);}
+          }else candidates=rank(candidateBox);
         }
         const best=candidates[0],score=best?.score||0;
         const weight=width/box.height;
@@ -723,13 +800,13 @@
       const before=tokens.slice(from,to),x=before[0].box.x,end=before.at(-1).box.x+before.at(-1).box.width;
       if(end-x>maxWidth||before.some(t=>!t.id||t.manual||t.box.height<30))continue;
       const box={x,y:line.box.y,width:end-x,height:line.box.height};budget.remaining--;
-      const native=recognizeLine(mask,box,templates,'reference-grid',new Map());
+      const native=recognizeLine(mask,box,templates,'reference-grid');
       const nativeTight=native.length===before.length&&native.every((t,i)=>t.id===before[i].id&&overlap(t.box,before[i].box)>=.85&&
         Number.isFinite(t.segmentationMargin)&&t.segmentationMargin>=0&&t.segmentationMargin<.01);
       const nativeContested=!nativeTight&&(native.length!==before.length||native.some((t,i)=>t.id!==before[i].id||overlap(t.box,before[i].box)<.85||
         !Number.isFinite(t.segmentationMargin)||t.segmentationMargin<0||t.segmentationMargin<.045));
       if(!nativeTight&&!nativeContested)continue;
-      const after=recognizeLine(mask,box,adapted,'reference-grid',new Map());
+      const after=recognizeLine(mask,box,adapted,'reference-grid');
       const rescored=before.map(t=>{const ref=byId.get(t.id);return {...t,score:ref?matchDescriptor(describe(mask,t.box),[ref])[0]?.score||0:0};});
       if(nativeTight?!referenceGridSupported(rescored,native,after,byId,box):!contestedGridSupported(rescored,native,after,byId,box))continue;
       for(const token of after)token.certain=false;
@@ -774,15 +851,16 @@
         });
         if(supported>=3){
           const adaptedById=new Map(adapted.map(t=>[t.id,t]));
-          const rescored=line.tokens.map(token=>{
-            if(!token.id)return token;
-            const template=adaptedById.get(token.id);
-            const score=matchDescriptor(describe(mask,token.box),[template])[0]?.score||0;
-            return {...token,score};
-          });
           try{
-            const tokens=recognizeLine(mask,line.box,adapted,'components',new Map());
+            const tokens=recognizeLine(mask,line.box,adapted,'components');
             const differs=tokens.length!==line.tokens.length||tokens.some((token,i)=>token.id!==line.tokens[i]?.id);
+            // Only a changed segmentation needs comparison with the original.
+            const rescored=differs&&line.tokens.map(token=>{
+              if(!token.id)return token;
+              const template=adaptedById.get(token.id);
+              const score=matchDescriptor(describe(mask,token.box),[template])[0]?.score||0;
+              return {...token,score};
+            });
             // Local evidence gates already require a meaningful gain in every
             // changed region. A fixed whole-row gain dilutes that evidence as
             // more unchanged glyphs are added; only require no regression here.
@@ -815,30 +893,30 @@
     for(const token of tokens){const w=token.box.width/height;sum+=token.score*w-.025;weight+=w;}
     return weight?sum/weight:0;
   }
-  function rowFencedHysteresis(gray,width,height,bands,coreTh,tailTh,polarity){
-    const out=new Uint8Array(width*height),q=new Int32Array(width*height),light=polarity==='light';
+  function rowFencedHysteresis(gray,width,b,coreTh,tailTh,polarity,out,q){
+    const height=gray.length/width,light=polarity==='light';
     const isCore=v=>light?v>coreTh:v<=coreTh,isWeak=v=>light?v>tailTh:v<=tailTh;
-    const fences=[];
-    for(let bi=0;bi<bands.length;bi++){
-      const b=bands[bi];
-      const yMin=bi===0?Math.max(0,b.y-6):Math.floor((bands[bi-1].y+bands[bi-1].height+b.y)/2);
-      const yMax=bi===bands.length-1?Math.min(height-1,b.y+b.height+6):Math.floor((b.y+b.height+bands[bi+1].y)/2)-1;
-      fences.push({yMin,yMax});
-      let head=0,tail=0;
-      for(let y=yMin;y<=yMax;y++){
-        const row=y*width;
-        for(let x=b.x;x<b.x+b.width;x++){const idx=row+x;if(isCore(gray[idx])){out[idx]=1;q[tail++]=idx;}}
-      }
-      while(head<tail){
-        const idx=q[head++],x=idx%width,y=(idx/width)|0;
-        const yy0=y>yMin?y-1:yMin,yy1=y<yMax?y+1:yMax,xx0=x>0?x-1:0,xx1=x+1<width?x+1:width-1;
-        for(let yy=yy0;yy<=yy1;yy++){
-          const row=yy*width;
-          for(let xx=xx0;xx<=xx1;xx++){const ni=row+xx;if(!out[ni]&&isWeak(gray[ni])){out[ni]=1;q[tail++]=ni;}}
+    out.fill(0,0,gray.length);
+    let head=0,tail=0,edge=light?-1:256;
+    for(let y=0;y<height;y++){
+      const row=y*width;
+      for(let x=b.x;x<b.x+b.width;x++){const idx=row+x;if(isCore(gray[idx])){out[idx]=1;q[tail++]=idx;}}
+    }
+    while(head<tail){
+      const idx=q[head++],x=idx%width,y=(idx/width)|0;
+      const yy0=y>0?y-1:0,yy1=y+1<height?y+1:height-1,xx0=x>0?x-1:0,xx1=x+1<width?x+1:width-1;
+      for(let yy=yy0;yy<=yy1;yy++){
+        const row=yy*width;
+        for(let xx=xx0;xx<=xx1;xx++){
+          const ni=row+xx;
+          if(out[ni])continue;
+          const v=gray[ni];
+          if(isWeak(v)){out[ni]=1;q[tail++]=ni;}
+          else if(light?v>edge:v<edge)edge=v;
         }
       }
     }
-    return {mask:{width,height,data:out,threshold:coreTh,polarity},fences};
+    return {width,height,data:out,threshold:coreTh,polarity,edge};
   }
   async function refineFadedRows(gray,image,baseline,chosen,templates,background,options,progress){
     if(options.threshold!=null||options.detail===false||imageEvidence(chosen)>=.78||!chosen.lines.some(l=>l.box.height>=40))return chosen;
@@ -851,31 +929,49 @@
     }))].filter(t=>Math.abs(t-baseline.threshold)>=4);
     if(!tailThresholds.length)return chosen;
     const baseBands=baseline.lines.map(l=>l.box);
-    const masks=tailThresholds.map(tailTh=>({tailTh,...rowFencedHysteresis(gray,image.width,image.height,baseBands,baseline.threshold,tailTh,baseline.polarity)}));
+    // Fences are disjoint. Visit the full width, but only keep one band at
+    // a time. Each pixel is marked on enqueue, so it enters the queue once.
+    const fences=baseBands.map((b,i)=>{
+      const start=i===0?Math.max(0,b.y-6):Math.floor((baseBands[i-1].y+baseBands[i-1].height+b.y)/2);
+      const end=i===baseBands.length-1?Math.min(image.height,b.y+b.height+7):Math.floor((b.y+b.height+baseBands[i+1].y)/2);
+      return {start,end};
+    });
+    const capacity=image.width*Math.max(...fences.map(f=>f.end-f.start));
+    const out=new Uint8Array(capacity),queue=new Int32Array(capacity);
     const lines=[];let changed=0,count=0;
     for(let row=0;row<chosen.lines.length;row++){
       if(options.cancelled?.())throw Error('已取消识别。');
       const current=chosen.lines[row],baseH=baseline.lines[row]?.box.height||current.box.height;
       let selected=current,bestEv=fixedHeightEvidence(current.tokens,baseH);
       if(baseH>=40){
-        for(const {tailTh,mask,fences} of masks){
-          const f=fences[row],candBox=bounds(mask,0,f.yMin,image.width,f.yMax+1);
-          if(!candBox||candBox.height<40||overlap(candBox,current.box)<.7)continue;
+        const {start,end}=fences[row],band=gray.subarray(start*image.width,end*image.width);
+        // Fixed seeds and fence: any new path must cross a rejected neighbor
+        // of the previous flood. Keep the first tail on an identical mask.
+        let edge;
+        for(const tailTh of tailThresholds){
+          if(edge!==undefined&&(dark?edge>tailTh:edge<=tailTh))continue;
+          const mask=rowFencedHysteresis(band,image.width,baseBands[row],baseline.threshold,tailTh,baseline.polarity,out,queue);
+          edge=mask.edge;
+          const local=bounds(mask);
+          if(!local||local.height<40)continue;
+          const candBox={...local,y:local.y+start};
+          if(overlap(candBox,current.box)<.7)continue;
           const rowCache=new Map();
           let candTokens;
           try{
-            candTokens=recognizeLine(mask,candBox,templates,false,rowCache);
+            candTokens=recognizeLine(mask,local,templates,false,rowCache);
             let candEv=fixedHeightEvidence(candTokens,baseH);
             if(candEv<.86){
               for(const mode of [true,'dense']){
-                const alt=recognizeLine(mask,candBox,templates,mode,rowCache),altEv=fixedHeightEvidence(alt,baseH);
+                const alt=recognizeLine(mask,local,templates,mode,rowCache),altEv=fixedHeightEvidence(alt,baseH);
                 if(altEv>candEv+.008){candTokens=alt;candEv=altEv;}
               }
             }
             if(candEv>bestEv+.008){
               const safeTokens=candTokens.map(t=>{
-                const peer=current.tokens.find(p=>p.certain&&p.id===t.id&&overlap(p.box,t.box)>=.85);
-                return {...t,certain:t.certain&&Boolean(peer)};
+                const box={...t.box,y:t.box.y+start};
+                const peer=current.tokens.find(p=>p.certain&&p.id===t.id&&overlap(p.box,box)>=.85);
+                return {...t,box,certain:t.certain&&Boolean(peer)};
               });
               selected={...current,box:candBox,tokens:safeTokens,hysteresis:{core:baseline.threshold,tail:tailTh}};
               bestEv=candEv;
@@ -916,12 +1012,21 @@
       // this pass; interpolation never changes their original resolution gate.
       return baseline.lines.filter(l=>l.box.height>=30).length>=3?refineRepeatedGlyphs(image,refined,templates,options,progress,grayData):refined;
     }
-    const passes=[baseline];let previousMask=mask;
+    // At fixed polarity threshold masks are nested, so equal ink counts
+    // imply equal pixels. As in binarizeGray, all-ink masks become blank.
+    function inkCount(threshold){
+      let count=0;
+      for(let v=0;v<=threshold;v++)count+=hist[v];
+      if(mask.polarity==='light')count=gray.length-count;
+      return count===gray.length?0:count;
+    }
+    const passes=[baseline];let previousCount=inkCount(mask.threshold);
     for(const [idx,threshold] of thresholds.entries()){
       if(options.cancelled?.())throw Error('已取消识别。');
+      const count=inkCount(threshold);
+      if(count===previousCount)continue;
+      previousCount=count;
       const variant=binarizeGray(gray,hist,image.width,image.height,{threshold,polarity:mask.polarity});
-      if(variant.data.every((v,i)=>v===previousMask.data[i]))continue;
-      previousMask=variant;
       let result;
       try{
         const bands=rowBands(variant,options.oneLine,templates);
@@ -985,8 +1090,7 @@
     for(const variants of groups.values())variants.sort((a,b)=>a.targetHeight-b.targetHeight);
     return groups;
   }
-  function vectorWinner(candidate,templates,current,height,profile){
-    const native=matchDescriptor(candidate,templates);
+  function vectorWinner(candidate,native,current,height,profile){
     // The primary recognizer may have used a better threshold or page-local
     // references. Do not undo that result when these plain source pixels
     // disagree, or when the native candidate already has a clear margin.
@@ -1003,10 +1107,594 @@
     // Require both raster resolutions, not the best of many noisy votes.
     return ranked.length>=2&&ranked[0].score>=.94&&ranked[0].score-ranked[1].score>=.06?ranked[0]:null;
   }
+  // A faint tip can disappear from the tight bounds, stretching the remaining
+  // strokes into a convincing but narrower rival. Compare both kinds of errors
+  // outside the existing one-cell allowance on the fine grid.
+  function strokeErrors(observed,expected){
+    if(!observed?.count||!expected?.count)return null;
+    let extra=0,missing=0;
+    for(let i=0;i<observed.rows.length;i++){
+      extra+=pop(observed.rows[i]&~expected.wide[i]);
+      missing+=pop(expected.rows[i]&~observed.wide[i]);
+    }
+    return {extra:extra/observed.count,missing:missing/expected.count};
+  }
+  function improvesStrokes(prior,err){
+    return prior&&err&&err.extra<=prior.extra*.5&&err.missing<=prior.missing&&err.extra+err.missing<=.10&&
+      prior.extra+prior.missing-err.extra-err.missing>=.06;
+  }
+  async function reviewSoftWidths(result,gray,templates,options){
+    const byId=new Map(templates.map(t=>[t.id,t])),light=result.polarity==='light';
+    // Sample only the actual source rectangle, including any faint ink outside
+    // the tight box. The probe never borrows pixels from a neighbouring token.
+    function sample(x,y,width,height,threshold){
+      const data=new Uint8Array(width*height);
+      for(let row=0,k=0;row<height;row++){
+        const offset=(y+row)*result.width+x;
+        for(let col=0;col<width;col++){
+          const v=gray[offset+col];
+          data[k++]=Number(light?v>threshold:v<=threshold);
+        }
+      }
+      return describe({width,height,data},{x:0,y:0,width,height});
+    }
+    function alternative(tokens,i,threshold,core){
+      const token=tokens[i],{box:b,candidates}=token;
+      if(!token.id||token.manual||token.thresholdConsensus||b.height<30||b.height>96||
+        token.segmentationMargin<.045||candidates.length<2||token.score-candidates[1].score<.035||token.score>.94)return;
+      const prev=tokens[i-1]?.box,left=prev?prev.x+prev.width:0,right=tokens[i+1]?.box.x??result.width;
+      let prior,winner;
+      for(const c of candidates.slice(1)){
+        // Restore the template aspect at the measured height, anchoring either
+        // side. Never move a cut or assume that off-image pixels are white.
+        const t=byId.get(c.id),width=Math.round(t.ratio*b.height),delta=width-b.width;
+        if(delta<.1*b.height||delta>.4*b.height)continue;
+        for(const x of [b.x,b.x-delta]){
+          if(x<left||x+width>right)continue;
+          if(!prior){
+            if(!hasSoftEdges(gray,result.width,b,threshold,result.polarity))return;
+            prior=strokeErrors(sample(b.x,b.y,b.width,b.height,threshold).fine,byId.get(token.id).fine);
+            if(!prior)return;
+          }
+          const probe=sample(x,b.y,width,b.height,threshold),err=strokeErrors(probe.fine,t.fine);
+          // Explain at least half the stray ink without adding missing strokes.
+          if(!improvesStrokes(prior,err))continue;
+          const supports=d=>{
+            const [first,second]=matchDescriptor(d,templates);
+            return second&&first.id===c.id&&first.score>=Math.max(.84,token.score+.06)&&first.score-second.score>=.06;
+          };
+          if(!supports(probe)||!supports(sample(x,b.y,width,b.height,core)))continue;
+          if(winner&&winner!==c)return;
+          winner=c;
+        }
+      }
+      return winner;
+    }
+    for(const line of result.lines){
+      const threshold=line.sampling?.threshold??result.threshold,core=threshold+(light?8:-8);
+      if(core<0||core>254||line.hysteresis||line.pageMatching)continue;
+      for(let i=0;i<line.tokens.length;i++){
+        if(i%64===0){
+          await yieldSlice();
+          if(options.cancelled?.())throw Error('已取消识别。');
+        }
+        const winner=alternative(line.tokens,i,threshold,core);
+        if(!winner)continue;
+        // The probe changes only the suggested reading. Keep the source box
+        // and scores, and discard evidence that supported the previous ID.
+        const {samplingStable,thresholdStable,...token}=line.tokens[i];
+        line.tokens[i]={...token,id:winner.id,score:winner.score,certain:false,
+          candidates:[winner,...token.candidates.filter(c=>c!==winner)]};
+      }
+    }
+  }
+  // A faint right tip can bias the tight width even on an otherwise sharp row.
+  // Only revisit a stable but weak match, never move a cut or promote confidence.
+  function projectedTip(line,i,gray,mask,templates,profile,observed,native){
+    const token=line.tokens[i],{box:b,candidates}=token,h=line.box.height;
+    if(h>=40||b.y!==line.box.y||h-b.height>1||line.segmentation||line.sampling||line.pageMatching||line.hysteresis||
+       token.thresholdConsensus||token.thresholdStable!==undefined||token.segmentationMargin<.045||
+       token.score<.72||token.score>=.84||candidates.length<2||token.score-candidates[1].score<.035||
+       candidates[1].score===candidates[2]?.score)return;
+    const next=candidates[1],target=templates.find(t=>t.id===next.id);
+    const width=Math.round(target.ratio*b.height),right=line.tokens[i+1]?.box.x??mask.width;
+    if(width-b.width<.1*b.height||width-b.width>.4*b.height||b.x+width>right)return;
+    if(native.length!==candidates.length||native.some((c,j)=>c.id!==candidates[j].id)||
+       native[0].id!==token.id||native[0].score<.72||native[0].score-native[1].score<.035)return;
+    const probe=describe(mask,{...b,width}),[first,second]=matchDescriptor(probe,templates);
+    if(!second||first.id!==next.id||first.score<Math.max(.84,token.score+.06)||first.score-second.score<.06)return;
+    const prior=strokeErrors(observed.fine,templates.find(t=>t.id===token.id).fine),err=strokeErrors(probe.fine,target.fine);
+    if(!improvesStrokes(prior,err))return;
+
+    // Use the two finest vector rasters before low-resolution aliasing.
+    // All rivals must fit on the same source patch, clear of adjacent ink.
+    const pairs=candidates.map(c=>profile.get(c.id)?.slice(-2));
+    if(pairs.some(p=>p?.length!==2||p[0].targetHeight<64||p.some((t,j)=>t.targetHeight!==pairs[0][j].targetHeight)))return;
+    const span=Math.max(width,...pairs.flat().map(t=>Math.round(t.ratio*h)));
+    if(b.x+span>right||span>1.9*h)return;
+    const light=mask.polarity==='light',value=k=>light?255-gray[k]:gray[k];
+    let fg=255,bg=0,tip=255,tipRow=-1;
+    for(let y=0;y<h;y++){
+      const start=(b.y+y)*mask.width+b.x;
+      for(let x=0;x<span;x++){
+        const k=start+x,v=value(k);
+        if(x>=b.width&&mask.data[k])return;
+        if(x===b.width&&mask.data[k-1]&&v<tip){tip=v;tipRow=y;}
+        fg=Math.min(fg,v);bg=Math.max(bg,v);
+      }
+    }
+    if(bg-fg<40||bg-tip<.2*(bg-fg))return;
+    // Project 4x4 subcell coverage from the 64x64 bit grid. Compare soft
+    // Dice separately against binary ink and the original grayscale silhouette.
+    function fit(t,checkTip){
+      const w=Math.round(t.ratio*h),rows=t.fine.rows;
+      let ink=0,tone=0,area=0,inkDot=0,toneDot=0;
+      for(let y=0;y<h;y++)for(let x=0;x<span;x++){
+        let count=0;
+        if(x<w)for(let j=0;j<4;j++){
+          const offset=2*Math.floor((4*y+j+.5)*16/h);
+          for(let a=0;a<4;a++){
+            const u=Math.floor((4*x+a+.5)*16/w);
+            count+=(rows[offset+(u>>>5)]>>>(u&31))&1;
+          }
+        }
+        // Both rasters must put ink at the measured gray tip itself.
+        if(checkTip&&y===tipRow&&x===b.width&&count<4)return [0,0];
+        const k=(b.y+y)*mask.width+b.x+x,p=count/16,v=(bg-value(k))/(bg-fg);
+        ink+=mask.data[k];tone+=v*v;area+=p*p;inkDot+=p*mask.data[k];toneDot+=p*v;
+      }
+      return [2*inkDot/(ink+area),2*toneDot/(tone+area)];
+    }
+    let score=1;
+    for(let s=0;s<2;s++){
+      const scores=pairs.map((pair,j)=>fit(pair[s],j===1));
+      for(let k=0;k<2;k++){
+        const best=scores[1][k];
+        if(best<.94||scores.some((other,j)=>j!==1&&best-other[k]<.06))return;
+        score=Math.min(score,best);
+      }
+    }
+    return {id:next.id,score,projected:true};
+  }
+  // Revisit only unresolved neighbours after threshold and page selection.
+  // Original ink stays in the graph, including the unsplit alternative.
+  async function reviewBridges(result,shared,options){
+    const eligible=t=>!t.certain&&!t.manual&&t.id&&t.score>=(t.candidates[1]?.score||0);
+    let mask,checked=0,count=result.lines.reduce((n,l)=>n+l.tokens.length,0);
+    for(const line of result.lines){
+      const {height,y}=line.box;
+      if(height<40||height>96||line.pageMatching||line.hysteresis||line.sampling||line.thresholdConsensus)continue;
+      for(let i=0;i<line.tokens.length&&checked<8;){
+        if(!eligible(line.tokens[i])){i++;continue;}
+        const start=i;
+        while(i<line.tokens.length&&eligible(line.tokens[i]))i++;
+        if(i-start>4)continue;
+        const before=line.tokens.slice(start,i),x=before[0].box.x,last=before.at(-1).box,width=last.x+last.width-x;
+        if(width<height*.8||width>height*3||!before.some(t=>t.score<.8))continue;
+        if(checked++)await yieldSlice();
+        if(options.cancelled?.())throw Error('已取消识别。');
+        if(!mask)mask=binarizeGray(shared.grayData.gray,shared.grayData.hist,result.width,result.height,{threshold:result.threshold,polarity:result.polarity});
+        const box={x,y,width,height},atoms=atomsFor(mask,box,'bridge-cuts');
+        if(atoms.length<2||atoms.length>40)continue;
+        const after=matchAtoms(mask,box,shared.templates,atoms,atoms.length);
+        if(after.length<2||after.length>4||count+after.length-before.length>1500||
+          after.some(t=>!t.id||t.box.height<30||t.score<.84||t.score-(t.candidates[1]?.score||0)<.035)||
+          after.length===before.length&&after.every((t,j)=>t.id===before[j].id)||
+          before.some(t=>t.score>=.84&&!after.some(a=>a.id===t.id&&overlap(t.box,a.box)>=.85))||
+          fixedHeightEvidence(after,height)<=fixedHeightEvidence(before,height)+.06)continue;
+        // New boundaries cannot confirm themselves, even with a strong match.
+        for(const t of after)t.certain=false;
+        line.tokens.splice(start,before.length,...after);
+        i=start+after.length;count+=after.length-before.length;
+        line.segmentation={method:'bridge-cuts',sourceHeight:height};
+      }
+    }
+  }
+  // Several detached glyphs can share a blank scanline. rowBands tests a
+  // single shape there, so a whole row can survive as two weak fragments.
+  async function reviewDetachedRows(result,shared,options){
+    const weak=line=>!line.sampling&&!line.hysteresis&&!line.pageMatching&&!line.thresholdConsensus&&
+      line.tokens.every(t=>!t.manual&&!t.certain&&t.candidates.every(c=>c.score<.72));
+    const {lines,width,height}=result;
+    let mask,checked=0;
+    for(let i=0;i+1<lines.length&&checked<12;i++){
+      const top=lines[i],bottom=lines[i+1];
+      if(!weak(top)||!weak(bottom))continue;
+      const start=top.box.y,end=bottom.box.y+bottom.box.height,h=end-start;
+      const from=start+top.box.height,to=bottom.box.y;
+      if(h<30||to<=from||to-from>=h*.4)continue;
+      if(checked++)await yieldSlice();
+      if(options.cancelled?.())throw Error('已取消识别。');
+      if(!mask)mask=binarizeGray(shared.grayData.gray,shared.grayData.hist,width,height,result);
+      // Never bridge a discarded third band. Search the native graph with
+      // all its unknown edges, then require clean gaps between glyphs.
+      if(bounds(mask,0,from,width,to))continue;
+      const box=bounds(mask,0,start,width,end),atoms=atomsFor(mask,box);
+      if(atoms.length<2||atoms.length>64)continue;
+      const tokens=matchAtoms(mask,box,shared.templates,atoms,14);
+      if(tokens.length<2||tokens.length>top.tokens.length+bottom.tokens.length)continue;
+      const supported=(t,k)=>{
+        if(!t.certain||t.score<.90)return false;
+        const b=t.box,prev=tokens[k-1]?.box,rows=shared.templates.find(p=>p.id===t.id)?.fine?.rows;
+        if(!rows||prev&&prev.x+prev.width>=b.x)return false;
+        // The actual gap must cross an interior blank row of the winning
+        // template. Each half must contribute ink, yet be weaker on its own.
+        const mid=Math.floor(((from+to)/2-b.y)*64/b.height);
+        if(mid<1||mid>=63||rows[mid*2]||rows[mid*2+1])return false;
+        const upper=bounds(mask,b.x,start,b.x+b.width,from),lower=bounds(mask,b.x,to,b.x+b.width,end);
+        if(!upper||!lower||lower.y-upper.y-upper.height>=b.height*.4)return false;
+        return [upper,lower].every(part=>t.score>=(matchDescriptor(describe(mask,part),shared.templates)[0]?.score||0)+.06);
+      };
+      if(!tokens.every(supported))continue;
+      for(const t of tokens)t.certain=false;
+      lines.splice(i,2,{box,tokens,segmentation:{method:'detached-rows',sourceHeight:h}});
+    }
+  }
+  // Two separate strokes can both fade beyond the tight right edge. Their
+  // shared extension can recover a shape outside the original shortlist.
+  function pairedTips(token,right,result,gray,templates){
+    const {box:b,candidates}=token,h=b.height;
+    if(token.certain||token.manual||!token.id||token.thresholdConsensus||token.thresholdStable!==undefined||
+       h<30||h>96||token.segmentationMargin<.045||token.score<.72||token.score>=.84||
+       candidates.length<2||token.score-candidates[1].score<.035)return;
+    const span=Math.min(right-b.x,b.width+Math.floor(.4*h)+1,Math.floor(1.9*h)+1);
+    if(span-b.width<=.1*h||!hasSoftEdges(gray,result.width,b,result.threshold,result.polarity))return;
+    const light=result.polarity==='light',split=light?254-result.threshold:result.threshold;
+    const patch=new Uint8Array(span*h);
+    let fg=255,bg=0;
+    for(let y=0;y<h;y++)for(let x=0;x<span;x++){
+      const v=gray[(b.y+y)*result.width+b.x+x],a=light?255-v:v;
+      patch[y*span+x]=a;
+      if(x>=b.width&&a<=split)return;
+      fg=Math.min(fg,a);bg=Math.max(bg,a);
+    }
+    const soft=Math.min(Math.round(split+(bg-split)/3),Math.floor(bg-.2*(bg-fg)));
+    if(split<8||soft<=split)return;
+    // Trace from real ink, require a clear channel between the tips and
+    // stop before a neighbour, the image edge or an incomplete contour.
+    const tips=[];
+    let width=b.width,band=0;
+    for(let y=0;y<h;y++){
+      const row=y*span;
+      if(patch[row+b.width-1]>split){
+        let x=span-1;
+        while(x>=b.width/2&&patch[row+x]>soft)x--;
+        if(x<b.width/2)band++;
+        continue;
+      }
+      let end=b.width;
+      while(end<span&&patch[row+end]<=soft)end++;
+      if(end===span)return;
+      if(end-b.width>=.1*h){tips.push({y,end,band});width=Math.max(width,end);}
+    }
+    if(!tips.length||tips[0].band===tips.at(-1).band)return;
+    function sample(w,threshold){
+      const data=new Uint8Array(w*h);
+      for(let y=0;y<h;y++)for(let x=0;x<w;x++)data[y*w+x]=Number(patch[y*span+x]<=threshold);
+      return describe({width:w,height:h,data},{x:0,y:0,width:w,height:h});
+    }
+    // The inferred extent must independently win against the entire pool
+    // at the source, core and contour thresholds. Never export a probe score.
+    const native=sample(b.width,split),prior=strokeErrors(native.fine,templates.find(t=>t.id===token.id).fine);
+    let target;
+    for(const level of [split,split-8,soft]){
+      const probe=sample(width,level),[first,second]=matchDescriptor(probe,templates);
+      if(!second||first.score<Math.max(.84,token.score+.06)||first.score-second.score<.06)return;
+      if(!target){
+        if(candidates.some(c=>c.id===first.id))return;
+        target=templates.find(t=>t.id===first.id);
+        // Check each tip at its own horizontal and vertical position.
+        for(const {y,end} of tips){
+          const u=Math.floor((end-.5)*64/width),v=Math.floor((y+.5)*64/h);
+          if(!(target.fine.wide[2*v+(u>>>5)]>>>(u&31)&1))return;
+        }
+      }
+      if(first.id!==target.id||!improvesStrokes(prior,strokeErrors(probe.fine,target.fine)))return;
+    }
+    const choice=matchDescriptor(native,[target])[0];
+    // Keep the native aspect and unknown-edge gates, including tied cutoffs.
+    if(choice&&choice.score>=.35&&choice.score<candidates.at(-1).score)return choice;
+  }
+  // A short, blurred stroke can shrink the tight box and make a different
+  // shape look convincing. Compare column ink in two separated bands at
+  // native aspect. Nothing outside the original box supplies evidence.
+  function bandChoice(token,right,result,gray,templates){
+    const {box:b,candidates}=token,{width:w,height:h}=b;
+    if(!token.certain||token.manual||token.thresholdStable!==undefined||token.thresholdConsensus||
+       h<30||h>64||w>1.9*h||token.score>.94||candidates.length<2)return;
+    const light=result.polarity==='light',split=light?254-result.threshold:result.threshold;
+    const value=k=>light?255-gray[k]:gray[k];
+    let fg=255,bg=0,blank=0,gap=0,cut=0;
+    for(let y=0;y<h;y++){
+      let ink=false;
+      for(let x=0,k=(b.y+y)*result.width+b.x;x<w;x++){
+        const v=value(k+x);
+        fg=Math.min(fg,v);bg=Math.max(bg,v);
+        if(bg-fg>=40)return;
+        if(v<=split)ink=true;
+      }
+      if(ink){
+        if(blank>gap){gap=blank;cut=y-Math.ceil(gap/2);}
+        blank=0;
+      }else blank++;
+    }
+    if(bg-fg<18||gap<.1*h||cut-gap/2<.15*h||h-cut-gap/2<.15*h)return;
+    const pair=width=>[new Float64Array(width),new Float64Array(width)];
+    const tone=pair(w),binary=pair(w);
+    let middle=0,area=0;
+    for(let y=0;y<h;y++){
+      const side=Number(y>=cut);
+      for(let x=0,k=(b.y+y)*result.width+b.x;x<w;x++){
+        const v=value(k+x);
+        if(bg-v>.05*(bg-fg))area++;
+        if(v>fg+.2*(bg-fg)&&v<bg-.2*(bg-fg))middle++;
+        tone[side][x]+=bg-v;binary[side][x]+=Number(v<=split);
+      }
+    }
+    if(!area||middle<.2*area)return;
+    // Smooth the pixel bins symmetrically. Keep the full template norm:
+    // clipped ink never improves the fit by disappearing from its denominator.
+    const smooth=(a,i)=>(a[i-1]||0)+2*(a[i]||0)+(a[i+1]||0);
+    function cosine(a,b){
+      let dot=0,aa=0,bb=0;
+      for(let x=-1;x<=Math.max(a.length,b.length);x++){
+        const p=smooth(a,x),q=smooth(b,x);
+        dot+=p*q;aa+=p*p;bb+=q*q;
+      }
+      return aa&&bb?dot/Math.sqrt(aa*bb):0;
+    }
+    const fits=candidates.map(c=>{
+      const t=templates.find(t=>t.id===c.id),span=Math.round(t.ratio*h),cols=pair(span);
+      for(let y=0;y<64;y++){
+        const band=cols[Number((y+.5)*h>=64*cut)];
+        for(let x=0;x<64;x++)if(t.fine.rows[2*y+(x>>>5)]>>>(x&31)&1)band[Math.floor((x+.5)*span/64)]++;
+      }
+      const fit=source=>Math.min(cosine(source[0],cols[0]),cosine(source[1],cols[1]));
+      return {c,span,tone:fit(tone),binary:fit(binary)};
+    });
+    const best=fits.find(f=>f.tone>=.96&&f.binary>=.96&&fits.every(g=>g===f||
+      f.tone-g.tone>=.06&&f.binary-g.binary>=.06));
+    if(!best||best.c===candidates[0]||best.c.score<.35||candidates.some(c=>c!==best.c&&c.score===best.c.score))return;
+    if(best.span-w>=.1*h&&best.span-w<=.4*h&&b.x+best.span<=right)return best.c;
+  }
+  // A vertical cut may hand the tip of one stroke to the next glyph. Split
+  // only the evidence, never the source rectangles, by whole ink components.
+  async function reviewInterleaved(result,shared,options){
+    const {width:stride,threshold,polarity}=result,light=polarity==='light',core=threshold+(light?8:-8);
+    if(core<0||core>254)return;
+    let checked=0;
+    for(const line of result.lines){
+      const {tokens,box:{height,y}}=line;
+      if(height<40||height>96||line.pageMatching||line.sampling||line.hysteresis||line.thresholdConsensus)continue;
+      for(let i=0;i+1<tokens.length&&checked<8;i++){
+        const a=tokens[i],b=tokens[i+1],x=a.box.x,cut=b.box.x-x,width=cut+b.box.width;
+        if(a.box.width!==cut||width>3*height||!a.id||!b.id||a.manual||b.manual||a.vectorRefinement||b.vectorRefinement)continue;
+        // A third touching glyph could be part of the same component.
+        const prev=tokens[i-1]?.box,next=tokens[i+2]?.box;
+        if(prev&&prev.x+prev.width>=x||next&&next.x<=x+width)continue;
+        const weak=a.score<b.score?a:b,strong=weak===a?b:a;
+        if(weak.certain||weak.score>=.84||strong.score<.84||weak.candidates.length<2||
+           weak.score-weak.candidates[1].score<.035||strong.score-(strong.candidates[1]?.score||0)<.035)continue;
+        if(checked++)await yieldSlice();
+        if(options.cancelled?.())throw Error('已取消识别。');
+        function probe(level){
+          const patch=()=>({width,height,data:new Uint8Array(width*height)});
+          const mask=patch(),left=patch(),right=patch();
+          for(let row=0,k=0;row<height;row++)for(let col=0;col<width;col++){
+            const v=shared.grayData.gray[(y+row)*stride+x+col];
+            mask.data[k++]=Number(light?v>level:v<=level);
+          }
+          let tied=false;
+          componentCuts(mask,{x:0,y:0,width,height},(lo,hi,qx,qy,n)=>{
+            const mid=lo+hi+1;
+            if(mid===2*cut)tied=true;
+            const side=mid<2*cut?left:right;
+            for(let j=0;j<n;j++)side.data[qy[j]*width+qx[j]]=1;
+          });
+          const l=bounds(left),r=bounds(right);
+          if(tied||!l||!r||l.x+l.width<=r.x||Math.min(l.height,r.height)<height*.85)return;
+          function winner(side,box,token){
+            if(overlap({...box,x:x+box.x,y:y+box.y},token.box)<(token===strong?.85:.7))return;
+            const [best,rival]=matchDescriptor(describe(side,box),shared.templates);
+            if(rival&&best.score>=.9&&best.score-rival.score>=.06)return best.id;
+          }
+          const first=winner(left,l,a),second=winner(right,r,b);
+          if(strong===a?first!==a.id:second!==b.id)return;
+          return weak.candidates.find(c=>c.id===(weak===a?first:second));
+        }
+        const choice=probe(threshold);
+        if(!choice||choice.id===weak.id||choice.score<.35||weak.candidates.some(c=>c!==choice&&c.score===choice.score)||probe(core)!==choice)continue;
+        // Keep the native score and pending status. Stability belonged to
+        // the old reading, not to the suggestion from partitioned ink.
+        const {thresholdStable,...token}=weak;
+        tokens[weak===a?i:i+1]={...token,id:choice.id,score:choice.score,candidates:[choice,...weak.candidates.filter(c=>c!==choice)]};
+        i++;
+      }
+    }
+  }
+  // A horizontal tear can displace the lower part of an entire row. Each
+  // isolated glyph votes independently for one scanline and one translation.
+  async function reviewScanSteps(result,shared,options){
+    const {width:stride,threshold,polarity}=result,{gray}=shared.grayData;
+    const light=polarity==='light',core=threshold+(light?8:-8);
+    if(core<0||core>254)return;
+    const ink=(i,level)=>light?gray[i]>level:gray[i]<=level;
+    function step(b){
+      const {x,y,width,height}=b,edge=Math.ceil(height/5);
+      let cut,peak=0,tied=false;
+      for(let row=y+edge;row<y+height-edge;row++){
+        const at=row*stride+x;
+        let diff=0;
+        for(let i=at;i<at+width;i++)diff+=ink(i,threshold)!==ink(i-stride,threshold);
+        if(diff>peak){peak=diff;cut=row;tied=false;}
+        else if(diff===peak)tied=true;
+      }
+      if(tied||peak<6)return;
+      // Count the overlap inside this box only. Shifting ink past either
+      // edge must still incur its full mismatch, even near another glyph.
+      const at=cut*stride+x;
+      let dx=0,best=0;
+      for(let d=-8;d<=8;d++){
+        let gain=0;
+        for(let j=0;j<width;j++)if(ink(at+j-stride,threshold)){
+          gain+=Number(j+d>=0&&j+d<width&&ink(at+j+d,threshold))-Number(ink(at+j,threshold));
+        }
+        if(gain>best){dx=d;best=gain;tied=false;}
+        else if(gain===best)tied=true;
+      }
+      if(!tied&&Math.abs(dx)>=3&&2*best>=.6*peak)return {cut,dx};
+    }
+    function winner(b,{cut,dx},level){
+      const width=b.width+Math.abs(dx),height=b.height,data=new Uint8Array(width*height);
+      for(let y=0;y<height;y++){
+        const at=(b.y+y)*stride+b.x,start=y*width+Math.max(dx,0)-(b.y+y>=cut?dx:0);
+        for(let x=0;x<b.width;x++)data[start+x]=ink(at+x,level);
+      }
+      const [first,next]=matchDescriptor(describe({width,height,data}),shared.templates);
+      if(next&&first.score>=.9&&first.score-next.score>=.06)return first.id;
+    }
+    let checked=0;
+    for(const line of result.lines){
+      const {tokens,box:{height}}=line;
+      if(height<40||height>96||tokens.length<4||tokens.length>32||line.segmentation||line.sampling||
+         line.pageMatching||line.hysteresis||line.thresholdConsensus||tokens.filter(t=>t.id&&!t.certain&&t.score<.84).length<3)continue;
+      if(checked++>=8)break;
+      await yieldSlice();
+      if(options.cancelled?.())throw Error('已取消识别。');
+      const votes=tokens.map((t,i)=>{
+        const b=t.box,prev=tokens[i-1]?.box,next=tokens[i+1]?.box;
+        if(!t.id||b.height<height*.8||b.width>2*height||prev&&prev.x+prev.width>=b.x||next&&b.x+b.width>=next.x)return;
+        return step(b);
+      });
+      for(let i=0;i<tokens.length;i++){
+        const t=tokens[i],v=votes[i];
+        if(!v||!t.id||t.manual||t.certain||t.score>=.84||t.vectorRefinement||t.thresholdStable!==undefined||
+           t.candidates.length<2||t.score-t.candidates[1].score<.035||t.segmentationMargin<.045)continue;
+        if(votes.filter(p=>p&&p.cut===v.cut&&p.dx===v.dx).length<=tokens.length/2)continue;
+        const id=winner(t.box,v,threshold);
+        if(!id||id===t.id||winner(t.box,v,core)!==id)continue;
+        const choice=t.candidates.find(c=>c.id===id);
+        if(!choice||choice.score<.35||t.candidates.some(c=>c!==choice&&c.score===choice.score))continue;
+        // Only reorder pending native alternatives, keeping their raw scores.
+        tokens[i]={...t,id,score:choice.score,candidates:[choice,...t.candidates.filter(c=>c!==choice)]};
+      }
+    }
+  }
+  // Tiny soft strokes can lose their relative ink coverage at binarization.
+  // Integrate source pixels over each cell, including fractional edge pixels.
+  // The common area factor cancels out of the centered correlation.
+  function coverageChoice(t,result,shared){
+    const {box:b,candidates}=t,{width:w,height:h}=b,{gray}=shared.grayData;
+    if(!t.id||t.manual||t.certain||t.vectorRefinement||t.thresholdStable!==undefined||t.thresholdConsensus||
+       h<12||h>=30||w<8||w>2*h||t.segmentationMargin<.045||candidates.length<2||
+       t.id!==candidates[0].id||t.score<.65||t.score>=.84||t.score-candidates[1].score>=.035||
+       candidates.some((c,i)=>i&&c.score>=candidates[i-1].score)||
+       !hasSoftEdges(gray,result.width,b,result.threshold,result.polarity))return;
+    const shapes=candidates.map(c=>shared.templates.filter(shape=>shape.id===c.id));
+    if(shapes.some(group=>group.length!==1||!group[0].fine))return;
+    const light=result.polarity==='light';
+    function winner(size){
+      const cells=new Float64Array(size*size);
+      for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+        const v=gray[(b.y+y)*result.width+b.x+x],ink=light?v:255-v;
+        for(let j=Math.floor(y*size/h);j*h<(y+1)*size;j++){
+          const dy=Math.min((j+1)*h,(y+1)*size)-Math.max(j*h,y*size);
+          for(let i=Math.floor(x*size/w);i*w<(x+1)*size;i++){
+            const dx=Math.min((i+1)*w,(x+1)*size)-Math.max(i*w,x*size);
+            cells[j*size+i]+=ink*dx*dy;
+          }
+        }
+      }
+      let best=0,next=0,choice;
+      for(const [i,c] of candidates.entries()){
+        const template=shapes[i][0];
+        const rows=size===8?template.rows:template.fine.rows,stride=size>>>3,n=cells.length;
+        let sx=0,sy=0,xx=0,yy=0,xy=0;
+        for(let k=0;k<n;k++){
+          // One cell spans a 4x4 block of the 32 or 64 pixel template.
+          const at=Math.floor(k/size)*4*stride+((k%size)>>>3),shift=(k&7)*4;
+          let y=0;
+          for(let r=0;r<4;r++)y+=BIT_COUNTS[(rows[at+r*stride]>>>shift)&15];
+          const x=cells[k];
+          sx+=x;sy+=y;xx+=x*x;yy+=y*y;xy+=x*y;
+        }
+        const norm=Math.sqrt((n*xx-sx*sx)*(n*yy-sy*sy));
+        if(!norm)return;
+        const score=(n*xy-sx*sy)/norm;
+        if(score>best){next=best;best=score;choice=c;}
+        else if(score>next)next=score;
+      }
+      if(best>=.75&&best-next>=.06)return choice;
+    }
+    // Require agreement at both scales. A fifth-place tie beyond the
+    // shortlist is invisible, so never promote its last slot.
+    const c=winner(8);
+    if(c&&c!==candidates[0]&&c!==candidates[4]&&c.score>=.6&&winner(16)===c)return c;
+  }
   async function recognize(image,templateMasks,options={},progress=()=>{}){
-    const shared={};
-    const result=await recognizeRaster(image,templateMasks,options,progress,shared);
-    if(!options.vectorProfile||options.threshold!=null||options.detail===false||!result.lines.length)return result;
+    const shared={},reviews=[];
+    // A short final slice can finish before a queued Cancel click runs.
+    // Start the fallback's wait after the last row of each pass so normal
+    // yields can satisfy it. Only this job's latest notification matters.
+    let lastRowTurn;
+    const report=options.cancelled?p=>{
+      progress(p);
+      if(p.done===p.total)lastRowTurn=new Promise(resolve=>setTimeout(resolve,0));
+    }:progress;
+    let result=await recognizeRaster(image,templateMasks,options,report,shared);
+    if(options.threshold==null&&options.detail!==false&&result.lines.length){
+      await reviewSoftWidths(result,shared.grayData.gray,shared.templates,options);
+      await reviewBridges(result,shared,options);
+      if(result.lines.length>1)await reviewDetachedRows(result,shared,options);
+      for(const line of result.lines){
+        if(line.segmentation||line.pageMatching||line.hysteresis||line.sampling||line.thresholdConsensus)continue;
+        for(let i=0;i<line.tokens.length;i++){
+          if(i%64===0){
+            await yieldSlice();
+            if(options.cancelled?.())throw Error('已取消识别。');
+          }
+          const t=line.tokens[i],right=line.tokens[i+1]?.box.x??result.width;
+          if(t.certain){
+            const choice=bandChoice(t,right,result,shared.grayData.gray,shared.templates);
+            if(choice)reviews.push({t,choice});
+            continue;
+          }
+          const c=pairedTips(t,right,result,shared.grayData.gray,shared.templates);
+          if(c)line.tokens[i]={...t,id:c.id,score:c.score,candidates:[c,...t.candidates.slice(0,4)]};
+        }
+      }
+    }
+    if(options.vectorProfile&&options.threshold==null&&options.detail!==false&&result.lines.length){
+      result=await reviewVectors(image,templateMasks,options,report,shared,result);
+    }
+    // Certain tokens pass through vector review unchanged. Apply the veto
+    // last so it cannot trigger a new pass or lend support to other matches.
+    for(const {t,choice} of reviews){
+      t.certain=false;t.id=choice.id;t.score=choice.score;
+      t.candidates=[choice,...t.candidates.filter(c=>c!==choice)];
+    }
+    if(options.threshold==null&&options.detail!==false&&result.lines.length){
+      await reviewInterleaved(result,shared,options);
+      await reviewScanSteps(result,shared,options);
+      for(const line of result.lines){
+        if(line.box.height>=30||line.segmentation||line.sampling||line.pageMatching||line.hysteresis||line.thresholdConsensus)continue;
+        for(let i=0;i<line.tokens.length;i++){
+          if(i%32===0){
+            await yieldSlice();
+            if(options.cancelled?.())throw Error('已取消识别。');
+          }
+          const t=line.tokens[i],choice=coverageChoice(t,result,shared);
+          if(choice)line.tokens[i]={...t,id:choice.id,score:choice.score,candidates:[choice,...t.candidates.filter(c=>c!==choice)]};
+        }
+      }
+    }
+    if(lastRowTurn){
+      await lastRowTurn;
+      if(options.cancelled?.())throw Error('已取消识别。');
+    }
+    return result;
+  }
+  async function reviewVectors(image,templateMasks,options,progress,shared,result){
     if(options.cancelled?.())throw Error('已取消识别。');
     const profile=prepareVectorProfile(options.vectorProfile,templateMasks.map(t=>t.id));
     if(!result.lines.some(row=>row.tokens.some(token=>!token.certain&&!token.manual&&token.id&&token.box.height>=16)))return {...result,vectorReview:{checked:0,changed:0}};
@@ -1018,14 +1706,19 @@
     const lines=[];
     for(const [row,line] of result.lines.entries()){
       if(options.cancelled?.())throw Error('已取消识别。');
-      const tokens=line.tokens.map(token=>{
+      const tokens=line.tokens.map((token,i)=>{
         if(token.certain||token.manual||!token.id||token.box.height<16)return token;
         checked++;
-        const first=vectorWinner(describe(mask,token.box),templates,token.id,token.box.height,profile);
+        const winner=source=>{
+          const observed=describe(source,token.box),native=matchDescriptor(observed,templates);
+          return vectorWinner(observed,native,token.id,token.box.height,profile)||
+            projectedTip(line,i,gray,source,templates,profile,observed,native);
+        };
+        const first=winner(mask);
         if(!first||first.id===token.id)return token;
         if(!alternate)alternate=binarizeGray(gray,hist,image.width,image.height,{threshold:altThreshold,polarity:result.polarity});
-        const second=vectorWinner(describe(alternate,token.box),templates,token.id,token.box.height,profile);
-        if(second?.id!==first.id)return token;
+        const second=winner(alternate);
+        if(second?.id!==first.id||second.projected!==first.projected)return token;
         const candidate=token.candidates.find(c=>c.id===first.id);if(!candidate)return token;
         changed++;
         return {...token,id:first.id,score:candidate.score,certain:false,candidates:[candidate,...token.candidates.filter(c=>c.id!==first.id)],vectorRefinement:{from:token.id,minScore:Math.min(first.score,second.score)}};

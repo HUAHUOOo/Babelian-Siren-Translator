@@ -27,6 +27,20 @@ for(const scale of [1,5,10])for(const angle of [0,47,-90,179]){
  assert(Math.abs(normal-9.48)<1e-9,'Only the second normal band reaches this contact');
  assert(!separate.contactRecovered);assert.deepEqual(separate.hits,touch.hits.slice(1));
 }
+// At the second band's y=9.48, 246*.52 is below 128 and 247*.52
+// is above it. Both masks must pass, on at least four consecutive probes.
+for(const letterAlpha of [246,247])for(const baseAlpha of [127,128,129])for(const lastX of [3,4]){
+ const alpha=bandLetter.slice(),line=new Uint8Array(400);
+ for(let x=2;x<=5;x++)alpha[9*20+x]=x<=lastX?letterAlpha:0;
+ line.fill(baseAlpha,9*20,11*20);
+ const masks={...bandArgs.masks,A:{...bandArgs.masks.A,alpha},base:{...bandArgs.masks.base,alpha:line}};
+ const hit=I.prepare({...bandArgs,masks}).analyze(group(),true).items[0];
+ const expected=letterAlpha===247&&baseAlpha>=128&&lastX===4;
+ assert(hit.orderSensitive);
+ assert.equal(!!hit.contactRecovered,expected);
+ assert.deepEqual(hit.hits.slice(Number(expected)),wide.analyze(group(),true).items[0].hits.slice(1));
+ if(expected)assert.deepEqual([hit.first.at,hit.first.end,hit.first.count],[2,4,5]);
+}
 const g=group(),old=legacy.analyze(g,true),noBaseInk=I.prepare({...args,masks:{...args.masks,base:{...args.masks.base,alpha:new Uint8Array(400)}}});assert.deepEqual(noBaseInk.analyze(g,true),old,'No base ink means no recovery, even if the letter is close');
 const short=a.slice();for(let y=7;y<=9;y++)for(let x=3;x<=5;x++)short[y*20+x]=0;const shortGeometry=I.prepare({...args,masks:{...args.masks,A:{...args.masks.A,alpha:short}}});assert(!shortGeometry.analyze(group(),true).items[0].contactRecovered,'Isolated tiny contact cannot reorder');
 for(const change of [p=>{p.contact={x:108,y:109.6};},p=>{delete p.fit;}]){const g=group();change(g.items[0]);const before=JSON.stringify(g),next=geometry.analyze(g,true);assert(!next.items[0].contactRecovered);assert.equal(JSON.stringify(g),before);}

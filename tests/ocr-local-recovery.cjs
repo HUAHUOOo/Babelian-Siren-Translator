@@ -178,6 +178,25 @@ async function run(){
   assert.deepEqual(events,expectedEvents);
   assert(result.vectorReview.checked>0);
 
+  // A full-page flood queue is unnecessary even with two tail thresholds.
+  // Force a bounded allocation on this page and check absolute row positions.
+  const bounded={exports:{}};
+  class RowQueue extends Int32Array{
+    constructor(size){
+      assert(size<page.width*page.height,'A multi-row search must not queue the entire page');
+      super(size);
+    }
+  }
+  vm.compileFunction(src,['module','require','Int32Array'])(bounded,undefined,RowQueue);
+  assert.deepEqual(await bounded.exports.recognize(page,masks,{vectorProfile}),result);
+  assert.equal(result.fadedRefinement.rows,6);
+  for(const [i,line] of result.lines.entries()){
+    const top=12+i*78;
+    for(const box of [line.box,...line.tokens.map(t=>t.box)]){
+      assert(box.y>=top&&box.y+box.height<=top+70,'Row-local matching must return image coordinates');
+    }
+  }
+
   // Use the normal recognize() entry point with all row match-cache arguments
   // discarded. Keep the uncached path out of the production API.
   const signature='function recognizeLine(';
@@ -187,6 +206,23 @@ async function run(){
   const uncached={exports:{}};
   vm.compileFunction(uncachedSource,['module','require'])(uncached,undefined);
   assert.deepEqual(result,await uncached.exports.recognize(page,masks,{vectorProfile}));
+
+  // A clean page can finish without a faded or vector pass. Keep the last
+  // rows in one time slice, but let real timers deliver the queued cancel.
+  const fast={exports:{}};
+  vm.compileFunction(src,['module','require','Date'])(fast,undefined,{now:()=>100});
+  const clean=draw(Array.from({length:12},()=>['B','e','g']),{height:48,gap:4});
+  for(const [stage,settings] of [['baseline',{threshold:135}],['repeated',{vectorProfile}]]){
+    const expected=await OCR.recognize(clean,masks,settings);
+    let cancelled=false,retry;
+    await assert.rejects(fast.exports.recognize(clean,masks,{...settings,cancelled:()=>cancelled},p=>{
+      if(p.stage===stage&&p.done===p.total)setTimeout(()=>{
+        cancelled=true;
+        retry=fast.exports.recognize(clean,masks,settings);
+      },0);
+    }),/取消/);
+    assert.deepEqual(await retry,expected,'Immediate restart must match a fresh recognition');
+  }
 
   for(const stage of ['faded','vector']){
     let cancelled=false;

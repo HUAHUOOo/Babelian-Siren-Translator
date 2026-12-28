@@ -55,6 +55,44 @@ for(const [offset,vertical,inverse] of [[0,false,false],[4,false,false],[4,true,
  audit(engine.detectGroups(pixels),bitmap);assert.deepEqual(pixels.ink,before,'Detection must not change source pixels');
  if(offset===4&&!vertical&&!inverse){workerInput=image;workerBitmap=bitmap;}
 }
+// A clipped, one-pixel spiral has plenty of source ink but no coarse seeds.
+// It must neither invent a base nor abort detection in the next window.
+{
+ const width=1536,height=349,ink=new Float32Array(width*height);
+ for(const p of F.geometry.basePoints({cx:0,cy:168,baseSize:344})){
+  const x=Math.round(p.x),y=Math.round(p.y);
+  if(x>=0&&x<width&&y>=0&&y<height)ink[y*width+x]=.8;
+ }
+ assert(ink.filter(v=>v>.45).length>80);
+ const bitmap={width,height,ink};
+ assert.deepEqual(engine.detectGroups(bitmap),[]);
+ const center={cx:1210,cy:169,size:302};
+ const base=engine.reconstruct(bitmap,{...center,rotation:0},[]);
+ for(let i=0;i<ink.length;i++)ink[i]=Math.max(ink[i],base.ink[i]);
+ audit(engine.detectGroups(engine.binarize(rgba({width,height,ink}))),{width,height,centers:[center]});
+}
+// A one-row stitching gap can disconnect all the turns of a spiral.
+// An intact neighbour must not hide it, or license a mismatched pair.
+{
+ const width=610,height=305,size=246,blank={width,height,ink:new Float32Array(width*height)};
+ const left={cx:152,cy:152,size},right={cx:457,cy:152,size};
+ const draw=(p,rotation=0)=>engine.reconstruct(blank,{...p,rotation},[]).ink;
+ const upper=draw(left),neighbour=draw(right);
+ function scan(lower){
+  const ink=upper.map((v,i)=>{
+   const y=Math.floor(i/width);
+   return Math.max(neighbour[i],y<152?v:y===152?0:lower[i-1]);
+  });
+  const pixels=engine.binarize(rgba({width,height,ink})),before=pixels.ink.slice();
+  const found=engine.detectGroups(pixels);
+  assert.deepEqual(pixels.ink,before,'Seam detection must leave source ink untouched');
+  return found;
+ }
+ const joined=scan(upper),mismatched=scan(draw(left,150));
+ audit(joined,{width,height,centers:[left,right]});
+ audit(mismatched,{width,height,centers:[right]});
+ assert.deepEqual(joined[1],mismatched[0],'The original adjacent detection must be preserved exactly');
+}
 // Execute the actual worker/crop path. Empty letter templates keep this test
 // focused on preserving every detected base through transport and fitting.
 const messages=[],self={postMessage:message=>messages.push(message)};
